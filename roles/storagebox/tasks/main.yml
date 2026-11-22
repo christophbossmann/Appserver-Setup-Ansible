@@ -176,7 +176,7 @@
         state: directory
         owner: root
         group: root
-        mode: "0755"
+        mode: "0775"   # = what the mount shows (rclone --umask 002); 0755 would "change" on every run
 
     - name: Deploy the rclone mount systemd unit
       ansible.builtin.template:
@@ -225,7 +225,7 @@
       ansible.builtin.file:
         path: "{{ storagebox_mountpoint }}/{{ item.subdir }}"
         state: directory
-        mode: "0755"
+        mode: "0775"   # on the mount (rclone --umask 002)
       loop: "{{ storagebox_extra_mounts }}"
       loop_control: { label: "{{ item.name }}" }
 
@@ -298,7 +298,7 @@
       ansible.builtin.file:
         path: "{{ storagebox_mountpoint }}/{{ storagebox_root_path }}"
         state: directory
-        mode: "0755"
+        mode: "0775"   # on the mount (rclone --umask 002)
       when: (storagebox_root_path | default('') | length) > 0
 
     - name: Ensure declared directories exist on the box

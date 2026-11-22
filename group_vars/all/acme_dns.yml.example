@@ -63,7 +63,8 @@ acme_dns_disable_registration: true
 # and rejects anything else). So these are fixed, once-generated random UUIDs — the
 # declarative point stands (defined here, in git; created if missing), the ids just
 # aren't human-readable. The CNAME target is <subdomain-uuid>.{{ acme_dns_domain }}.
-acme_dns_accounts:
+acme_dns_accounts: "{{ acme_dns_accounts_base + (acme_dns_accounts_coder if 'coder_envs' in (caddy_services | default({})) else []) }}"
+acme_dns_accounts_base:
   - cert_domain: "{{ global_host }}"     # dev.example.com   (*.dev wildcard)
     username: "00000000-0000-4000-8000-000000000001"
     subdomain: "00000000-0000-4000-8000-000000000002"
@@ -72,9 +73,10 @@ acme_dns_accounts:
     username: "00000000-0000-4000-8000-000000000003"
     subdomain: "00000000-0000-4000-8000-000000000004"
     password: "{{ vault_acme_dns_int_password }}"
-  # Coder workspace apps (stacks/coder, caddy_services coder_envs): their own wildcard
-  # *.coder-envs.<global_host> -> its own account. Fresh UUIDs: python3 -c "import uuid; print(uuid.uuid4())"
-  # - cert_domain: "coder-envs.{{ global_host }}"
-  #   username: "<uuid>"
-  #   subdomain: "<uuid>"
-  #   password: "{{ vault_acme_dns_coder_envs_password }}"
+# Coder workspace apps (stacks/coder) — only on hosts with caddy_services coder_envs: their own
+# wildcard *.coder-envs.<global_host> -> its own account. Fresh UUIDs: python3 -c "import uuid; print(uuid.uuid4())"
+acme_dns_accounts_coder: []
+#  - cert_domain: "coder-envs.{{ global_host }}"
+#    username: "<uuid>"
+#    subdomain: "<uuid>"
+#    password: "{{ vault_acme_dns_coder_envs_password }}"

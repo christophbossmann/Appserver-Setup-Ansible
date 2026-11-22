@@ -9,6 +9,11 @@
     _lu_user: "{{ hostvars[inventory_hostname].ansible_user | default('ansible') }}"
     _lu_ssh: "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
     _lu_repo: "{{ role_path }}/../.."
+    # group_vars folders that apply to this host: all + its groups (those with a folder)
+    _lu_groups: >-
+      {{ (['all'] + group_names)
+         | map('regex_replace', '^', inventory_dir ~ '/group_vars/')
+         | select('directory') | map('basename') | list }}
   block:
     # The distro package (ansible-core 2.20 on current Ubuntu) — the controller runs the same
     # major version, so a playbook behaves the same in both places.
@@ -50,12 +55,24 @@
       when: not ansible_check_mode
 
     # The private config WITHOUT the vault files (those are written filtered below) and with
-    # only THIS host's host_vars.
+    # only THIS host's host_vars. group_vars: `all` plus every group the host is in (its setup
+    # profile, the profiles' shared `setups`, ...) — the on-host inventory below puts the host
+    # into the same groups, so an on-host run sees the same variables as the controller.
+    - name: Group folders on the host
+      ansible.builtin.file:
+        path: "{{ local_upgrade_dir }}/config/group_vars/{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+      loop: "{{ _lu_groups }}"
+
     - name: Sync group_vars (no vault) to the host
       ansible.builtin.command:
         argv: ["rsync", "-az", "--delete", "--no-owner", "--no-group", "--chmod=D700,F600",
                "--exclude=vault*", "-e", "{{ _lu_ssh }}", "--rsync-path=sudo rsync",
-               "{{ inventory_dir }}/group_vars/all/", "{{ _lu_user }}@{{ _lu_host }}:{{ local_upgrade_dir }}/config/group_vars/all/"]
+               "{{ inventory_dir }}/group_vars/{{ item }}/", "{{ _lu_user }}@{{ _lu_host }}:{{ local_upgrade_dir }}/config/group_vars/{{ item }}/"]
+      loop: "{{ _lu_groups }}"
       delegate_to: localhost
       become: false
       changed_when: false
@@ -98,6 +115,19 @@
           # not used to connect — it stays set because configs derive the public IP from it.
           [servers]
           {{ inventory_hostname }} ansible_connection=local ansible_python_interpreter=/usr/bin/python3 ansible_host={{ _lu_host }}
+          {% set _parents = local_upgrade_parent_groups | intersect(group_names) %}
+          {% set _leaves = group_names | reject('equalto', 'servers') | difference(_parents) %}
+          {% for g in _leaves %}
+
+          [{{ g }}]
+          {{ inventory_hostname }}
+          {% endfor %}
+          {% for p in _parents %}
+
+          # parent group: its children override it (same as in the controller's inventory)
+          [{{ p }}:children]
+          {{ _leaves | join('\n') }}
+          {% endfor %}
 
     - name: Write the on-host ansible.cfg
       ansible.builtin.copy:

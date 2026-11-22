@@ -5,8 +5,9 @@
 #
 # What this puts on the host (all root-only):
 #   /opt/ansible-local/repo     snapshot of this repository (playbooks, roles, stacks)
-#   /opt/ansible-local/config   this host's config: inventory (itself, local connection),
-#                               group_vars, its host_vars, and a FILTERED copy of the vault
+#   /opt/ansible-local/config   this host's config: inventory (itself, local connection, in
+#                               the same groups), the group_vars of all + its groups, its
+#                               host_vars, and a FILTERED copy of the vault
 #   /etc/app-upgrade/catalog.json   which services may be upgraded locally and how
 #   /usr/local/bin/app-upgrade      the only entry point (validates, pre-checks, runs)
 # Every normal run from the laptop refreshes the snapshot — AFTER it adopted versions that
@@ -40,6 +41,11 @@ local_upgrade_services:
 # Set it in host_vars; a key an upgrade playbook turns out to need simply makes that upgrade
 # fail before it changes anything ("undefined variable").
 local_upgrade_vault_exclude: []
+
+# Inventory groups of the host that are PARENTS of its other groups (e.g. the shared `setups`
+# above the setup profiles): the on-host inventory nests them the same way, so a profile still
+# overrides them there (flat groups of the same depth would be applied alphabetically).
+local_upgrade_parent_groups: [setups]
 
 # The private vault files to copy (filtered), relative to the inventory dir.
 local_upgrade_vault_files:

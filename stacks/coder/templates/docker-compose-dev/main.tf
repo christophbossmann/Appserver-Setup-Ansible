@@ -88,6 +88,22 @@ data "coder_parameter" "repo_url" {
   order        = 1
 }
 
+# A test environment of a release: set a tag (or branch) — every start checks it out before the
+# autostart builds; changing it restarts the workspace. Never over uncommitted changes.
+data "coder_parameter" "git_ref" {
+  name         = "git_ref"
+  display_name = "Git ref"
+  description  = "For test environments: branch or tag checked out on every start, e.g. v1.2.0 or main. Empty = leave the checkout alone (development). Skipped while there are uncommitted changes or unpushed commits."
+  type         = "string"
+  default      = ""
+  mutable      = true
+  order        = 2
+  validation {
+    regex = "^$|^[A-Za-z0-9._][A-Za-z0-9._/-]{0,199}$"
+    error = "A branch, tag or commit: letters, digits and . _ / - (not starting with - or /)."
+  }
+}
+
 data "coder_parameter" "data_mode" {
   name         = "data_mode"
   display_name = "Data"
@@ -95,7 +111,7 @@ data "coder_parameter" "data_mode" {
   type         = "string"
   default      = "persistent"
   mutable      = true
-  order        = 2
+  order        = 3
   option {
     name  = "Persistent"
     value = "persistent"
@@ -113,7 +129,7 @@ data "coder_parameter" "app_port" {
   type         = "number"
   default      = "3000"
   mutable      = true
-  order        = 3
+  order        = 4
 }
 
 data "coder_parameter" "app_shares" {
@@ -132,7 +148,7 @@ data "coder_parameter" "app_shares" {
   type         = "string"
   default      = ""
   mutable      = true
-  order        = 4
+  order        = 5
   validation {
     regex = "^(\\s*[0-9]{2,5}\\s*=\\s*(public|public-sso|private-sso|private)\\s*)?(,\\s*[0-9]{2,5}\\s*=\\s*(public|public-sso|private-sso|private)\\s*)*$"
     error = "Use port=level pairs, e.g. 3000=public, 8080=public-sso (levels: public, public-sso, private-sso, private)."
@@ -146,7 +162,7 @@ data "coder_parameter" "memory_gb" {
   type         = "number"
   default      = "6"
   mutable      = true
-  order        = 5
+  order        = 6
   validation {
     min = 2
     max = 24
@@ -168,7 +184,7 @@ data "coder_parameter" "db_user" {
   type         = "string"
   default      = "admin"
   mutable      = true
-  order        = 6
+  order        = 7
   validation {
     regex = "^[a-z_][a-z0-9_]{0,62}$"
     error = "Lowercase letters, digits and _ (not starting with a digit)."
@@ -181,7 +197,7 @@ data "coder_parameter" "db_password" {
   description  = "$PGPASSWORD — own password of this workspace's database; needed to open it in pgAdmin. A change is set in the database on the next start."
   type         = "string"
   mutable      = true
-  order        = 7
+  order        = 8
   # no default = required in the form; the empty alternative only lets the template import
   # (a dry run with empty values) pass
   validation {
@@ -202,6 +218,7 @@ locals {
   old_home_dir   = "${var.homes_dir}/${local.owner}/${local.ws}"
   old_docker_dir = "${var.docker_dir}/${local.owner}/${local.ws}"
   repo_url   = trimspace(data.coder_parameter.repo_url.value)
+  git_ref    = trimspace(data.coder_parameter.git_ref.value)
   repo_name  = local.repo_url == "" ? "" : trimsuffix(basename(local.repo_url), ".git")
   # a project folder, not the home itself: Claude Code does not remember "trust" for $HOME
   workdir = local.repo_name == "" ? "/home/coder/work" : "/home/coder/${local.repo_name}"
@@ -349,6 +366,31 @@ resource "coder_agent" "main" {
     if [ -n "${local.repo_url}" ] && [ ! -d "${local.workdir}/.git" ]; then
       git clone "${local.repo_url}" "${local.workdir}"
     fi
+    # Git ref (parameter): check out that tag/branch/commit before the autostart builds — only
+    # with a clean working tree and never away from commits that are not pushed, so no work is
+    # ever lost or hidden. A branch is updated (fast-forward only).
+    if [ -n "${local.git_ref}" ] && [ -d "${local.workdir}/.git" ]; then
+      ( cd "${local.workdir}" || exit 0
+        git fetch --tags --quiet origin || echo "WARNING: git fetch failed — using what is there"
+        cur=$(git rev-parse --abbrev-ref HEAD)
+        if [ -n "$(git status --porcelain)" ]; then
+          echo "WARNING: uncommitted changes in ${local.workdir} — NOT switching to ${local.git_ref} (stays on $cur)"
+        elif [ "$cur" != "${local.git_ref}" ] && [ "$(git rev-list --count HEAD --not --remotes)" != "0" ]; then
+          echo "WARNING: $cur has commits that are on no remote (not pushed) — NOT switching to ${local.git_ref}"
+        elif git show-ref --verify --quiet "refs/remotes/origin/${local.git_ref}"; then
+          if git switch --quiet "${local.git_ref}" 2>/dev/null || git switch --quiet -c "${local.git_ref}" --track "origin/${local.git_ref}"; then
+            git merge --ff-only --quiet "origin/${local.git_ref}" || echo "WARNING: branch ${local.git_ref} has diverged from origin — not updated"
+            echo "git ref: branch ${local.git_ref} at $(git rev-parse --short HEAD)"
+          else
+            echo "WARNING: could not switch to branch ${local.git_ref}"
+          fi
+        elif git switch --quiet --detach "${local.git_ref}"; then
+          echo "git ref: ${local.git_ref} at $(git rev-parse --short HEAD) (detached)"
+        else
+          echo "WARNING: ${local.git_ref} is no tag/branch/commit of the repository — stays on $(git rev-parse --abbrev-ref HEAD)"
+        fi
+      ) || true
+    fi
     # What every Claude session should know about this workspace: a managed file, imported by
     # ~/.claude/CLAUDE.md (your own notes there stay untouched).
     mkdir -p "$HOME/.claude" "$HOME/.local/state"
@@ -376,6 +418,11 @@ resource "coder_agent" "main" {
       (gitignored, may hold local dev secrets) is created from it on the first start (autostart).
       Real secrets of a production deployment never go into the repo.
     - No access to the host or production; production services go through the Ansible repo.
+    - Test environments are built from git, not from images passed between workspaces: a
+      second workspace with the parameter "Git ref" (tag/branch, checked out on every start
+      before the autostart; skipped while there are uncommitted changes) runs a given release.
+      This workspace's Git ref: `${local.git_ref == "" ? "(none — the checkout is left alone)" : local.git_ref}`.
+      Released images (CI) go to ghcr.io; a compose file may use `image: ...:$${TAG:-latest}`.
     - Autostart: `${local.workdir}/.coder/autostart.sh` (executable; fallback ~/.autostart.sh) runs
       on every workspace start, from the project folder, after Docker is up, with a 10 min limit.
       For a compose project typically:
