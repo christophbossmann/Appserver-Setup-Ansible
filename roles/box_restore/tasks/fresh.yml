@@ -12,7 +12,7 @@
     that: _bf_existing.stdout_lines | length == 0
     fail_msg: "Already installed here: {{ _bf_existing.stdout_lines }} — FRESH is for a rebuilt server."
 
-- name: "Fresh — set {{ item.app }}'s old data aside"
+- name: Fresh — set the app's old data aside
   ansible.builtin.shell: |
     set -euo pipefail
     R=(rclone --config '{{ storagebox_config_file }}')

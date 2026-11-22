@@ -1,0 +1,86 @@
+# Coder server + its own postgres. Deployed by roles/coder (prep -> this stack -> bootstrap).
+# Workspaces are NOT part of this file: coder creates them through the Docker socket from the
+# template (stacks/coder/templates/), on the shared {{ coder_workspace_network }} network.
+services:
+  coder:
+    image: {{ coder_image }}
+    container_name: coder
+    restart: unless-stopped
+    # the image runs as uid 1000; the docker group of the HOST lets it use the socket
+    # (= root-equivalent on the host -> the dashboard is tailnet-only + SSO)
+    group_add:
+      - "{{ coder_docker_gid }}"
+    ports:
+      - "127.0.0.1:{{ coder_port }}:7080"
+    environment:
+      CODER_HTTP_ADDRESS: "0.0.0.0:7080"
+      CODER_ACCESS_URL: "{{ coder_access_url }}"
+      CODER_WILDCARD_ACCESS_URL: "{{ coder_wildcard_access_url }}"
+      CODER_PG_CONNECTION_URL: "postgresql://coder:{{ vault_coder_db_password }}@coder-postgres:5432/coder?sslmode=disable"
+      CODER_SECURE_AUTH_COOKIE: "true"
+      CODER_PROXY_TRUSTED_HEADERS: "X-Forwarded-For"
+      CODER_PROXY_TRUSTED_ORIGINS: "172.16.0.0/12"
+      # admins may only create tokens up to 168h by default — roles/coder logs the CLI in the
+      # container in with a long-lived admin token (coder_token_lifetime)
+      CODER_MAX_ADMIN_TOKEN_LIFETIME: "{{ coder_token_lifetime | default('87600h') }}"
+      CODER_TELEMETRY_ENABLE: "false"
+      CODER_UPDATE_CHECK: "false"
+      CODER_PROMETHEUS_ENABLE: "true"
+      CODER_PROMETHEUS_ADDRESS: "0.0.0.0:2112"
+      CODER_OIDC_ISSUER_URL: "{{ coder_oidc_issuer }}"
+      CODER_OIDC_CLIENT_ID: "{{ coder_oidc_client_id }}"
+      CODER_OIDC_CLIENT_SECRET: "{{ coder_oidc_client_secret }}"
+      CODER_OIDC_SIGN_IN_TEXT: "{{ coder_oidc_sign_in_text }}"
+      CODER_OIDC_SCOPES: "openid,profile,email"
+      # Authentik sends email_verified=false: its users and their addresses are declared by an
+      # admin (authentik_users), never confirmed by mail — trusted as they are (decided 2026-11-10)
+      CODER_OIDC_IGNORE_EMAIL_VERIFIED: "true"
+      # Authentik decides who may log in (coder app access_groups) -> new users are allowed
+      CODER_OIDC_ALLOW_SIGNUPS: "true"
+      # Coder's built-in default GitHub login (on unless disabled) would be a second way in,
+      # around Authentik — off: Authentik (OIDC) is the only login
+      CODER_OAUTH2_GITHUB_DEFAULT_PROVIDER_ENABLE: "false"
+      # off until the bootstrap admin exists (roles/coder), then on: OIDC is the only way in
+      CODER_DISABLE_PASSWORD_AUTH: "{{ coder_password_auth_disabled | default(false) | bool | lower }}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # ~/.config/coderv2 + ~/.cache/coder (terraform providers)
+      - {{ coder_dir }}/server-home:/home/coder
+      # same paths as on the host: the template creates/renames the per-workspace folders from
+      # inside this container, and hands the same paths to Docker as bind mounts
+      - {{ coder_homes_dir }}:{{ coder_homes_dir }}
+      - {{ coder_wsdb_dir }}:{{ coder_wsdb_dir }}
+      - {{ coder_wsdata_dir }}:{{ coder_wsdata_dir }}
+      - {{ coder_wsdocker_dir }}:{{ coder_wsdocker_dir }}
+      # service workspace (pgAdmin: its data + the entries the workspaces write, servers.d)
+      - {{ coder_services_dir }}:{{ coder_services_dir }}
+      - /opt/coder/templates:/templates:ro
+    networks:
+      default:
+      coder_ws:
+        # fixed: roles/hardening lets the (otherwise isolated) workspaces reach this address
+        ipv4_address: "{{ coder_server_ip }}"
+    depends_on:
+      coder-postgres:
+        condition: service_healthy
+
+  coder-postgres:
+    image: {{ coder_postgres_image }}
+    container_name: coder-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: coder
+      POSTGRES_PASSWORD: "{{ vault_coder_db_password }}"
+      POSTGRES_DB: coder
+    volumes:
+      - {{ coder_db_dir }}/data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U coder -d coder"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+networks:
+  coder_ws:
+    name: {{ coder_workspace_network }}
+    external: true

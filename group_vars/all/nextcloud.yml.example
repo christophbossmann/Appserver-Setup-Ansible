@@ -163,7 +163,7 @@ nextcloud_sso_admins:
 # Nextcloud groups on each login. This grants NC admin by AUTHENTIK GROUP
 # MEMBERSHIP, without making the user an Authentik superuser.
 #   whitelist_regex : only these claim values become NC groups (keeps immich-users,
-#                     pg-users, ... OUT of Nextcloud). `admin` = NC administrator.
+#                     coder-users, ... OUT of Nextcloud). `admin` = NC administrator.
 #   restrict_login  : users whose claim carries NONE of the whitelisted groups may
 #                     not log in at all (defense in depth on top of the Authentik
 #                     app access binding). The local `admin` account is unaffected

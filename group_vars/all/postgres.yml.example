@@ -34,7 +34,7 @@ postgres_business_user: "business"                    # instance superuser (boot
 postgres_business_password: "{{ vault_postgres_business_password }}"
 postgres_business_db: "business"
 postgres_business_data_dir: "{{ data_root_business }}/db/data"   # business DB subvolume (@business_db); PGDATA in data/ so .snapshots stays out of PGDATA
-postgres_business_port: 5434                           # host loopback (5432=shared, 5433=supabase-pooler)
+postgres_business_port: 5434                           # host loopback (5432=shared)
 # App DB host + admin creds: nextcloud & immich point here (default was `postgres`).
 nextcloud_db_host: "{{ postgres_business_container }}"
 nextcloud_db_admin_user: "{{ postgres_business_user }}"

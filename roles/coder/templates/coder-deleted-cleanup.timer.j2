@@ -1,0 +1,10 @@
+# Managed by Ansible (roles/coder).
+[Unit]
+Description=Daily removal of old coder workspace folders
+
+[Timer]
+OnCalendar=*-*-* 05:10:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

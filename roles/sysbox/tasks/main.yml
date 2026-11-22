@@ -1,0 +1,117 @@
+---
+- name: Sysbox
+  when: sysbox_enabled | bool
+  block:
+    - name: Installed version
+      ansible.builtin.command: dpkg-query -W -f=${Version} sysbox-ce
+      register: _sb_installed
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Will the package be installed or upgraded in this run?
+      ansible.builtin.set_fact:
+        _sb_install: "{{ _sb_installed.rc != 0 or not (_sb_installed.stdout | default('')).startswith(sysbox_version) }}"
+
+    # 1) Docker's network settings first: with bip + default-address-pools present the installer
+    #    only reloads Docker (SIGHUP) instead of restarting it and moving docker0.
+    - name: Docker daemon.json (network defaults + the sysbox runtime once it exists)
+      ansible.builtin.copy:
+        dest: /etc/docker/daemon.json
+        mode: "0644"
+        content: "{{ _sb_daemon | to_nice_json }}\n"
+      vars:
+        _sb_daemon: >-
+          {{ {'bip': sysbox_docker_bip, 'default-address-pools': sysbox_docker_address_pools}
+             | combine({'runtimes': {'sysbox-runc': {'path': '/usr/bin/sysbox-runc'}}} if not _sb_install else {})
+             | combine(sysbox_docker_extra_config, recursive=true) }}
+      register: _sb_daemon_json
+
+    # bip/pools need a restart (all containers restart once — the first time only); later
+    # changes (the runtime entry) are a reload.
+    - name: Restart Docker for the network defaults (first time)
+      ansible.builtin.systemd:
+        name: docker
+        state: restarted
+      when: _sb_daemon_json is changed and _sb_install
+
+    - name: Reload Docker for the runtime entry
+      ansible.builtin.systemd:
+        name: docker
+        state: reloaded
+      when: _sb_daemon_json is changed and not _sb_install
+
+    # 2) The package (its installer adds the runtime to daemon.json and reloads Docker).
+    - name: Install jq (used by the Sysbox installer)
+      ansible.builtin.apt:
+        name: jq
+        state: present
+
+    - name: Install Sysbox
+      when: _sb_install
+      block:
+        - name: Download the package (checksum-verified)
+          ansible.builtin.get_url:
+            url: "{{ sysbox_deb_url }}"
+            dest: "/var/cache/sysbox-ce_{{ sysbox_version }}.deb"
+            checksum: "sha256:{{ sysbox_deb_sha256 }}"
+            mode: "0644"
+
+        - name: Install the package
+          ansible.builtin.apt:
+            deb: "/var/cache/sysbox-ce_{{ sysbox_version }}.deb"
+
+    # 3) daemon.json back to the declared content (now with the runtime) — Ansible owns the file.
+    - name: Docker daemon.json (with the sysbox runtime)
+      ansible.builtin.copy:
+        dest: /etc/docker/daemon.json
+        mode: "0644"
+        content: "{{ _sb_daemon | to_nice_json }}\n"
+      vars:
+        _sb_daemon: >-
+          {{ {'bip': sysbox_docker_bip, 'default-address-pools': sysbox_docker_address_pools,
+              'runtimes': {'sysbox-runc': {'path': '/usr/bin/sysbox-runc'}}}
+             | combine(sysbox_docker_extra_config, recursive=true) }}
+      register: _sb_daemon_json2
+      when: _sb_install
+
+    - name: Reload Docker (declared daemon.json)
+      ansible.builtin.systemd:
+        name: docker
+        state: reloaded
+      when: _sb_daemon_json2 is changed
+
+    # Ubuntu 26.04's AppArmor profile for fusermount3 only allows FUSE mounts below $HOME, /mnt,
+    # /media, /tmp, … — sysbox-fs mounts its per-container FUSE file system below
+    # /var/lib/sysboxfs ("failed to pre-register with sysbox-fs", DENIED "failed mntpnt
+    # match"). The profile includes local/fusermount3: allow exactly that, nothing more.
+    - name: AppArmor — fusermount3 may mount sysbox-fs below /var/lib/sysboxfs
+      ansible.builtin.copy:
+        dest: /etc/apparmor.d/local/fusermount3
+        mode: "0644"
+        content: |
+          # Managed by Ansible (roles/sysbox): sysbox-fs mounts one FUSE file system per
+          # Sysbox container below /var/lib/sysboxfs.
+          mount fstype=fuse options=(nosuid,nodev,rw) sysboxfs -> /var/lib/sysboxfs/**/,
+          umount /var/lib/sysboxfs/**/,
+      register: _sb_aa_local
+      when: ansible_facts.os_family | default('Debian') == 'Debian'
+
+    - name: AppArmor — reload the fusermount3 profile
+      ansible.builtin.command: apparmor_parser -r /etc/apparmor.d/fusermount3
+      when: _sb_aa_local is changed
+      changed_when: true
+
+    - name: Sysbox services running
+      ansible.builtin.systemd:
+        name: sysbox
+        enabled: true
+        state: started
+
+    - name: Docker knows the sysbox-runc runtime
+      ansible.builtin.command: docker info --format '{{ "{{" }}json .Runtimes{{ "}}" }}'
+      register: _sb_runtimes
+      changed_when: false
+      failed_when: "'sysbox-runc' not in _sb_runtimes.stdout"
+      check_mode: false
+      when: not (ansible_check_mode and _sb_install)

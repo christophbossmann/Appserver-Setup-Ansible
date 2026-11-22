@@ -13,7 +13,7 @@
 data_root: /srv
 
 data_root_business: "{{ data_root }}/business"       # immich + nextcloud + their DB (postgres-business)
-data_root_dev: "{{ data_root }}/dev"                 # n8n + supabase + their DB (postgres)
+data_root_dev: "{{ data_root }}/dev"                 # n8n + its DB (postgres), Coder workspaces
 data_root_authentik: "{{ data_root }}/authentik"     # authentik + its DB
 # PITR archives (WAL + base backups) of ALL postgres instances, one subdir each. Own
 # subvolume WITHOUT snapshots: the archive IS a backup, churns constantly and prunes itself
@@ -46,7 +46,8 @@ data_domains:
   - { name: business_db,    path: "{{ data_root_business }}/db",        subdirs: [data],       nodatacow: [data], snapshot: true }
   - { name: immich_data,    path: "{{ data_root_business }}/immich",    subdirs: [],                              snapshot: true }
   - { name: nextcloud_data, path: "{{ data_root_business }}/nextcloud", subdirs: [html, data],                    snapshot: true }
-  - { name: dev,       path: "{{ data_root_dev }}",       subdirs: [db, supabase/db, supabase/storage], nodatacow: [db, supabase/db], snapshot: true }
+  # dev: n8n DB (db/) + Coder (stacks/coder): its server DB, workspace homes, workspace DBs
+  - { name: dev,       path: "{{ data_root_dev }}",       subdirs: [db, coder/db, coder/homes, coder/wsdb], nodatacow: [db, coder/db, coder/wsdb], snapshot: true }
   - { name: authentik, path: "{{ data_root_authentik }}", subdirs: [db],                                nodatacow: [db],              snapshot: true }
   # snapshot: false -> subvolume only (no @..._snapshots, no snapper config). Keeps the
   # archives out of every other subvolume's snapshots.
@@ -61,6 +62,11 @@ data_domains:
   # all containers are down for a few minutes); the old one stays as <path>.before-subvolume.
   - { name: docker,     path: /var/lib/docker,     subdirs: [], snapshot: false, migrate_stop: [docker.socket, docker.service, containerd.service] }
   - { name: containerd, path: /var/lib/containerd, subdirs: [], snapshot: false, migrate_stop: [docker.socket, docker.service, containerd.service] }
+  # Sysbox (roles/sysbox, docker inside coder workspaces): its own state + the inner docker of
+  # every workspace (images, containers) — caches, rebuildable, no snapshots. coder-docker holds
+  # one folder per workspace (<user>/<workspace>), bind-mounted as the workspace's /var/lib/docker.
+  - { name: sysbox,       path: /var/lib/sysbox,                    subdirs: [], snapshot: false }
+  - { name: coder_docker, path: "{{ data_root_dev }}/coder-docker", subdirs: [], snapshot: false }
 
 # Extra block devices (set per host in host_vars, e.g. btrfs_extra_devices: [/dev/vdb]) join the
 # ROOT btrfs (roles/data_storage/tasks/extra_devices.yml): one pool, data single, metadata raid1.

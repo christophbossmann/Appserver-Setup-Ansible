@@ -59,6 +59,11 @@ vault_komodo_passkey: "CHANGEME"            # Core<->Periphery trust secret: ope
 vault_komodo_database_password: "CHANGEME"
 vault_komodo_init_admin_password: "CHANGEME"  # applied on first start only
 
+# --- Coder (stacks/coder) -----------------------------------------------------
+vault_coder_db_password: "CHANGEME"           # its own postgres (coder-postgres): openssl rand -hex 24
+vault_coder_admin_password: "CHANGEME"        # bootstrap admin (break-glass; normal login is Authentik): openssl rand -base64 24
+# (OIDC client secret: vault_authentik_oauth_coder_secret, with the other OIDC secrets)
+
 # --- Grafana ------------------------------------------------------------------
 # Applied on FIRST START only; change later via:
 #   docker exec grafana grafana-cli admin reset-admin-password NEW_PASSWORD
@@ -70,38 +75,12 @@ vault_n8n_webdav_password: "CHANGEME"
 # uncomment here AND n8n_encryption_key in group_vars/all/n8n.yml:
 # vault_n8n_encryption_key: "CHANGEME-long-random-string"
 
-# --- Claude Playground --------------------------------------------------------
-vault_playground_webdav_password: "CHANGEME"
-
 # --- Caddy basic_auth passwords (PLAINTEXT) -----------------------------------
 # Store the plaintext; the bcrypt hash Caddy needs is DERIVED deterministically at
 # render time with a fixed salt (caddy_basicauth_salt, roles/caddy/defaults/main.yml)
 # -> idempotent, one source of truth per credential, no hash+plaintext drift.
-vault_basicauth_playground: "CHANGEME"                       # shared playground password
-vault_basicauth_webdav_playground: "{{ vault_basicauth_playground }}"   # point at the shared one; override for a distinct value
-vault_basicauth_playwright: "{{ vault_basicauth_playground }}"
 vault_basicauth_immich_share: "CHANGEME"                     # separate: handed out with immich share links
 
-# Back-compat alias: Playwright's httpCredentials reads this name; derived from the
-# single source above so the two can never drift.
-vault_playground_basicauth_password: "{{ vault_basicauth_playground }}"
-# --- Supabase -----------------------------------------------------------------
-# Generate ALL of these with:  bash stacks/supabase/generate-keys.sh
-# (prints ready-to-paste values). ANON_KEY/SERVICE_ROLE_KEY are HS256 JWTs
-# signed with JWT_SECRET — regenerate them whenever vault_supabase_jwt_secret
-# changes. Length rules: jwt_secret >=32, secret_key_base >=64,
-# vault_enc_key ==32, realtime_enc_key ==16, pg_meta_crypto_key >=32.
-vault_supabase_postgres_password: "CHANGEME"
-vault_supabase_jwt_secret: "CHANGEME-at-least-32-characters-long-xx"
-vault_supabase_anon_key: "CHANGEME-hs256-jwt"
-vault_supabase_service_role_key: "CHANGEME-hs256-jwt"
-vault_supabase_dashboard_password: "CHANGEME"
-vault_supabase_secret_key_base: "CHANGEME-at-least-64-characters-long-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
-vault_supabase_vault_enc_key: "CHANGEME-exactly-32-characters--"
-vault_supabase_pg_meta_crypto_key: "CHANGEME-at-least-32-characters-xx"
-vault_supabase_realtime_enc_key: "CHANGEME16charxx"
-vault_supabase_s3_access_key_id: "CHANGEME"
-vault_supabase_s3_access_key_secret: "CHANGEME"
 # --- Authentik (IdP/SSO) ------------------------------------------------------
 # Generate with:  bash stacks/authentik/generate-keys.sh
 # secret_key: session/token signing — NEVER change on a live install.
@@ -119,9 +98,11 @@ vault_authentik_oauth_immich_secret: "CHANGEME"
 vault_authentik_oauth_komodo_secret: "CHANGEME"
 vault_authentik_oauth_pgadmin_secret: "CHANGEME"
 vault_authentik_oauth_headplane_secret: "CHANGEME"
+vault_authentik_oauth_coder_secret: "CHANGEME"
 
-# Service-account passwords (set via API by roles/authentik_bootstrap).
-vault_authentik_playwright_password: "CHANGEME"
+# Service-account passwords (set via API by roles/authentik_bootstrap), one per
+# authentik_service_accounts entry, e.g.:
+# vault_authentik_test_bot_password: "CHANGEME"
 
 # Human-user passwords (INITIAL-ONLY — applied only on a fresh install). One per
 # entry in authentik_users that declares a password.
@@ -142,6 +123,7 @@ vault_rclone_backup_conf: ""        # full [cloudbackup] rclone remote section (
 # Generate: openssl rand -hex 20
 vault_acme_dns_dev_password: "CHANGEME"
 vault_acme_dns_int_password: "CHANGEME"
+vault_acme_dns_coder_envs_password: "CHANGEME"   # only with coder_envs (stacks/coder): openssl rand -hex 20
 # ZeroSSL API key (optional CA fallback; empty = unused)
 vault_zerossl_api_key: ""
 

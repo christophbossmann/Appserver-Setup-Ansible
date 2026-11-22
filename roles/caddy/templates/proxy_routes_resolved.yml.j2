@@ -26,6 +26,9 @@
 {%   if route.caddy_forward_auth_except_paths | default([]) | length > 0 %}
   caddy_forward_auth_except_paths: {{ route.caddy_forward_auth_except_paths | to_json }}
 {%   endif %}
+{%   if route.caddy_forward_auth_except_host_regexp | default('') | length > 0 %}
+  caddy_forward_auth_except_host_regexp: {{ route.caddy_forward_auth_except_host_regexp | to_json }}
+{%   endif %}
 {%   if route.caddy_allow_paths | default([]) | length > 0 %}
   caddy_allow_paths: {{ route.caddy_allow_paths | to_json }}
 {%   endif %}
@@ -38,7 +41,9 @@
 {%   if route.healthcheck_skip is defined %}
   healthcheck_skip: {{ route.healthcheck_skip | bool | lower }}
 {%   endif %}
-  caddy_tls_mode: "{{ prof.caddy_tls_mode }}"
+  # A route may bring its own TLS mode (e.g. acme_dns for a wildcard of its own that the
+  # profile's *.<base> wildcard can't cover); default = the profile's.
+  caddy_tls_mode: "{{ route.caddy_tls_mode | default(prof.caddy_tls_mode) }}"
   caddy_bind_interfaces: {{ prof.caddy_bind_interfaces | default([]) | to_json }}
 {%   if route.caddy_extra is defined and route.caddy_extra | trim | length > 0 %}
   caddy_extra: |

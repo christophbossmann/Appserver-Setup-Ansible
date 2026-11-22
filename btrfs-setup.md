@@ -383,7 +383,7 @@ werden sie zurückgeladen.
 | **immich-Fotos/Videos** (inkl. `thumbs/`) | **`immich_data`** | **`/srv/business/immich`** |
 | Nextcloud-Dateien (html + user files) | `nextcloud_data` | `/srv/business/nextcloud` |
 | Authentik (DB + Daten) | `authentik` | `/srv/authentik` |
-| n8n / supabase (+ deren DB) | `dev` | `/srv/dev` |
+| n8n (+ DB), später Coder | `dev` | `/srv/dev` |
 
 > **Grundprinzip:** `@immich_data` ist ein **eigenes Subvolume** → der `@`-Tausch beim
 > System-Rollback fasst es **nie** an. Fotos gehen nur verloren/mit-zurück, wenn du **`immich_data`
@@ -492,7 +492,7 @@ sudo snapshot rollback <N>                 # -> bare System, @immich_data & Co. 
 sudo rm -rf /srv/business/db/data                     # PGDATA (immich+nextcloud+n8n) -> initdb frisch
 sudo rm -rf /srv/business/nextcloud/html /srv/business/nextcloud/data
 sudo rm -rf /srv/authentik/db
-#   @immich_data (Fotos) NICHT anfassen. @dev (n8n/supabase) hat KEIN Backup -> nur leeren, wenn
+#   @immich_data (Fotos) NICHT anfassen. @dev (n8n) hat KEIN Backup -> nur leeren, wenn
 #   Datenverlust dort ok ist.
 
 # 3) Kompletter Redeploy -> frische Stacks + leere DBs, am Ende die ans_post_install-Anker:

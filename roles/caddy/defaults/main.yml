@@ -255,6 +255,11 @@ proxy_routes: []
 #   - WebDAV clients can't do interactive SSO — keep those on basic_auth.
 #   - Each protected hostname ALSO needs a matching Proxy Provider + Application
 #     configured in Authentik and assigned to the embedded outpost.
+#   - caddy_forward_auth_except_paths: path prefixes that skip the gate.
+#   - caddy_forward_auth_except_host_regexp: a Host regexp that skips the gate — for a
+#     wildcard site where some hostnames are public on purpose (stacks/coder: ^pub-).
+# A route may also set its own caddy_tls_mode (default: its profile's), e.g. acme_dns for
+# a wildcard hostname of its own (*.<label>.<base>) that the profile wildcard can't cover.
 caddy_authentik_outpost: "127.0.0.1:{{ authentik_http_port | default(9000) }}"
 
 # Basic-auth convention: store the PLAINTEXT password in the vault as

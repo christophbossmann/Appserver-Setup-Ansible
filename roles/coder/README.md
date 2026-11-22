@@ -1,0 +1,112 @@
+# roles/coder
+
+Deploys [Coder](https://coder.com) (OSS edition) from `stacks/coder/` and manages what a plain
+compose stack can't. Settings: `group_vars/all/coder.yml` (example in the public repo).
+
+| Step | What |
+|---|---|
+| prep | host docker gid for the server container (socket access), workspace folders owned by uid 1000 |
+| stack | `compose_stack` with `stack: coder` — server + its own postgres (`coder-postgres`) |
+| bootstrap | first run: admin user (`admin`, password `vault_coder_admin_password`) + a 10-year token for the coder CLI **inside the container**; then `CODER_DISABLE_PASSWORD_AUTH=true` (OIDC only, switch: `coder_enable_password_auth`, default false) |
+| owners | `coder_owners` created as OIDC accounts + role owner (Authentik group/role sync is Premium) |
+| templates | `stacks/coder/templates/<name>/` pushed when its files or variables changed: `docker-dev` (workspace container + optional postgres sidecar), `docker-compose-dev` (Docker inside via Sysbox, for projects run with `docker compose`; needs `sysbox_enabled`) |
+| cleanup | daily timer removes folders of deleted workspaces after `coder_deleted_keep_days` |
+
+## Access
+
+- `coder.<internal_host>` — dashboard, IDE, `coder ssh` tunnel. Tailnet only, login with Authentik
+  (app `coder`; who may log in = its `access_groups`, e.g. `coder-users`).
+- `*.coder-envs.<global_host>` — apps in workspaces, public behind Authentik forward-auth
+  (domain-level provider `coder-envs`). Set per port in ONE place, the template parameter
+  "App shares" (`3000=public, 8080=public-sso, 5000=private-sso, 5173=private`):
+
+  | Level | Host prefix | In front | Coder share | Who |
+  |---|---|---|---|---|
+  | public | `pub-` | nothing | `public` | anyone, no login |
+  | public-sso | `pubsso-` | Authentik forward-auth | `public` | Authentik users with access to `coder-envs`, from anywhere |
+  | private-sso | `prisso-` | Authentik + Coder login | `authenticated` | every Coder user (Coder's login runs over the tailnet-only dashboard) |
+  | private | `pri-` | Authentik + Coder login | `owner` | only the workspace owner (same) |
+
+  Quick demos: Authentik/Coder do the login (public-sso, private-sso, private). Longer-lived
+  projects whose app logs in against Authentik ITSELF: share the port `public` and declare the
+  project in `coder_oidc_apps` (name, owner, workspace, port, access_groups) → Authentik app
+  `coder-<name>`, public client (PKCE) or `confidential: true` (secret
+  `vault_authentik_oauth_coder_<name>_secret`), redirect URIs on its `pub-` host; issuer
+  `$OIDC_ISSUER_BASE` + `coder-<name>/` in the workspace.
+
+  Coder's own "Open ports" sharing still exists next to it (instant, no restart; its hosts have no
+  prefix, so Authentik is always in front).
+
+- Laptop: VS Code Desktop via `coder config-ssh` (or the Coder extension), or VS Code in the
+  browser (code-server app) — also on an iPad. Phone: the Claude app (Remote Control).
+
+## Workspace network
+
+Workspaces share one Docker network (`coder_workspace_network`) but must not reach each other —
+one workspace runs untrusted code, another an AI agent. The role creates the network with
+inter-container traffic off (`com.docker.network.bridge.enable_icc=false`), a fixed bridge name
+and a fixed subnet; `roles/hardening` (`hardening_docker_bridge_allow`, set in
+`group_vars/all/coder.yml`) lets through only:
+
+- every workspace <-> the coder server (fixed address `coder_server_ip`: agents, DERP, apps)
+- the service workspace (`coder_pgadmin_ip`, its pgAdmin) -> port 5432 of the workspaces
+
+Workspaces get their addresses from `coder_workspace_ip_range`; fixed ones lie outside it.
+Docker applies these settings only when the network is created. An existing network without
+them makes the role stop with a hint; `-e coder_ws_recreate=true` replaces it: running
+workspaces are stopped (homes and data stay), coder and the network are recreated, the
+workspaces started again. Run `hardening` before (or with) `coder`, otherwise the agents can't
+reach the server on the new network.
+
+## Service workspace (shared applications)
+
+Template `service-workspace`, workspace `coder_services_workspace` of `coder_services_owner` —
+the role creates it when missing (and removes renamed templates listed in
+`coder_templates_absent`). An agent container plus one container per application on a network
+of their own; the app buttons are shared `authenticated` (every Coder user). It stops after
+`coder_services_idle_minutes` without use; opening an app starts it again.
+
+- **pgAdmin** (first application): desktop mode (no login of its own), saving passwords off. The
+  docker-compose-dev workspaces list themselves: while one runs, its template writes
+  `<coder_services_dir>/pgadmin/servers.d/<owner>--<workspace>.json` (host, database, user — no
+  password), a loader in the pgAdmin container loads the folder on every change. Connecting
+  needs the workspace's database password (its parameter). Only the service workspace
+  (`coder_pgadmin_ip`; its apps share the agent's network namespace) may reach port 5432.
+
+## DNS + certificate (once per host)
+
+- `_acme-challenge.coder-envs.<global_host>  CNAME  <subdomain>.<acme_dns_domain>.` — the account is
+  declared in `acme_dns_accounts` (registration is off on the self-hosted acme-dns).
+- `*.coder-envs.<global_host>  CNAME  <same target as *.<global_host>>` — needed because the record
+  above turns `coder-envs.<global_host>` into an existing name, below which the `*.<global_host>`
+  wildcard no longer answers.
+- App URLs: `<app>--<agent>--<workspace>--<user>.coder-envs.<global_host>` (agent = `main`).
+
+## Claude Code in a workspace
+
+The template installs Claude Code into the home. First time per workspace: open the **Claude**
+app (or run `claude` in a terminal), log in with the claude.ai subscription, answer the trust and
+"Enable Remote Control?" questions. From then on every start opens it in tmux with Remote Control
+(`claude --continue --rc <workspace>`); the Claude app on the phone shows the same conversation.
+
+## What the templates set up in every workspace
+
+- **Folders by workspace ID** (`<homes>/<user>/<workspace-id>`, likewise the database and Docker
+  folders) — renaming a workspace keeps its data. Name-based folders of older template versions
+  are moved over once on the next update.
+- **`~/.claude/coder-workspace.md`**, rewritten on every start and imported by
+  `~/.claude/CLAUDE.md` (own notes there stay): what Claude needs to know about the workspace —
+  project folder, autostart, URLs and share levels, database, Docker/Compose and where data must
+  live (compose: bind mounts below `./.data/` — in the home, with snapshots; named volumes only
+  for caches, they live in the workspace's Docker without snapshots).
+- **Autostart**: `<project>/.coder/autostart.sh` (fallback `~/.autostart.sh`) runs on every start,
+  in the compose template after Docker is up — e.g. `docker compose up -d --build`. Log:
+  `~/.local/state/autostart.log`. Claude may edit it like any project file.
+
+## Break-glass
+
+- CLI in the container lost its login (server home gone, DB kept): create a token as an owner in
+  the UI (Account → Tokens) and `docker exec -it coder coder login http://localhost:7080 --token <t>`.
+- No owner can log in (Authentik down, OIDC broken): run the role with
+  `-e coder_enable_password_auth=true`, log in as `admin` with `vault_coder_admin_password`, fix,
+  run the role again without it (password login off again).

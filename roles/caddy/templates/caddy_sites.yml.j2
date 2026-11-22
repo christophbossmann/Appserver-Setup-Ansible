@@ -9,6 +9,9 @@
 {% if route.caddy_forward_auth_except_paths | default([]) | length > 0 %}
   caddy_forward_auth_except_paths: {{ route.caddy_forward_auth_except_paths | to_yaml | trim }}
 {% endif %}
+{% if route.caddy_forward_auth_except_host_regexp | default('') | length > 0 %}
+  caddy_forward_auth_except_host_regexp: {{ route.caddy_forward_auth_except_host_regexp | to_json }}
+{% endif %}
 {% if route.caddy_allow_paths | default([]) | length > 0 %}
   caddy_allow_paths: {{ route.caddy_allow_paths | to_yaml | trim }}
 {% endif %}

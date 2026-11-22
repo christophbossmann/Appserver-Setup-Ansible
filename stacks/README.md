@@ -1,8 +1,8 @@
 # stacks/ — generic docker-compose services
 
 Services deployed via the generic `compose_stack` role. Each subdirectory is a
-self-contained service definition; postgres, komodo, pgadmin and
-playwright_mcp already live here (their old per-service roles are gone).
+self-contained service definition; postgres, komodo, pgadmin, immich,
+nextcloud, authentik, playwright_mcp and more live here (their old per-service roles are gone).
 
 ## Adding a new tool (example: Immich)
 
@@ -102,7 +102,7 @@ both enforce that.
 | immich | `immich-webdav` | `{{ immich_upload_dir }}` | `webdav-immich.int.<host>` | `127.0.0.1:8890` |
 | nextcloud | `nextcloud-webdav` | `{{ nextcloud_data_dir }}` | `webdav-nextcloud.int.<host>` | `127.0.0.1:8891` |
 
-Same pattern as `n8n-webdav` / `playground-webdav`:
+Same pattern as `n8n-webdav`:
 - **Image** `rclone-ldap:local` (built by `roles/rclone_ldap_image`), runs
   `rclone serve webdav --read-only --auth-proxy` as root purely to *read* files of
   any owner — the read-only mount blocks all writes.

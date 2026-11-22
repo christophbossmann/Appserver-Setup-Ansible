@@ -72,3 +72,9 @@ acme_dns_accounts:
     username: "00000000-0000-4000-8000-000000000003"
     subdomain: "00000000-0000-4000-8000-000000000004"
     password: "{{ vault_acme_dns_int_password }}"
+  # Coder workspace apps (stacks/coder, caddy_services coder_envs): their own wildcard
+  # *.coder-envs.<global_host> -> its own account. Fresh UUIDs: python3 -c "import uuid; print(uuid.uuid4())"
+  # - cert_domain: "coder-envs.{{ global_host }}"
+  #   username: "<uuid>"
+  #   subdomain: "<uuid>"
+  #   password: "{{ vault_acme_dns_coder_envs_password }}"

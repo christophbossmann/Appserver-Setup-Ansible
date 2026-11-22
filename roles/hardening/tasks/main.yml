@@ -706,6 +706,9 @@
       -A DOCKER-USER -m set --match-set blocklist4 src -m conntrack --ctstate NEW -j DROP
       {% endif %}
       -A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+      {% for r in hardening_docker_bridge_allow | default([]) %}
+      -A DOCKER-USER -i {{ r.bridge }} -o {{ r.bridge }}{{ (' -s ' ~ r.src) if r.src is defined else '' }}{{ (' -d ' ~ r.dst) if r.dst is defined else '' }}{{ (' -p ' ~ (r.proto | default('tcp')) ~ ' --dport ' ~ r.port) if r.port is defined else '' }} -j ACCEPT
+      {% endfor %}
       {% for item in hardening_ufw_full_access_ranges | default([]) %}
       {% if item.interface is defined %}
       -A DOCKER-USER -i {{ item.interface }} -j RETURN

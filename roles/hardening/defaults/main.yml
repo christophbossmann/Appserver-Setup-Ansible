@@ -49,6 +49,13 @@ hardening_docker_ufw_compat: true
 # List of { port, proto }, e.g. [{ port: 53, proto: udp }, { port: 53, proto: tcp }].
 hardening_docker_public_ports: []
 
+# Exceptions for a Docker network created with inter-container traffic off (icc=false): there
+# Docker drops traffic between its containers; these rules (ACCEPT in DOCKER-USER, before
+# Docker's own chains) let single flows through. List of { bridge, src?, dst?, port?, proto? }
+# — bridge = the network's interface name (com.docker.network.bridge.name). Set by the coder
+# settings (group_vars/all/coder.yml: workspaces <-> coder, pgAdmin -> :5432).
+hardening_docker_bridge_allow: []
+
 hardening_fail2ban_maxretry: 10
 hardening_fail2ban_findtime: "10m"
 hardening_fail2ban_bantime: "15m"            # FIRST ban; repeat offenders escalate (below)

@@ -29,7 +29,6 @@ machine. Most day-to-day work is `server-all.yml` with `--tags`.
 | **`server-base.yml`** | Base machine setup only: hardening, users, Docker, Tailscale. Run once per new host before `server-all.yml`. |
 | **`server-proxy.yml`** | Installs Caddy + the `cloudflared` package. Attaches a Cloudflare tunnel only with `-e cloudflared_service_install=true -e cloudflared_tunnel_connector_token=…`. |
 | **`server-immich.yml`** | Test/subset: postgres + immich + immich_uploader only. |
-| **`server-playground.yml`** | Test/subset: the Claude Playground (Supabase + playground-ctl) with its Caddy route. |
 | **`preload-images.yml`** | Pre-pulls the Docker images so a later `server-all.yml` starts containers in seconds instead of pulling. |
 
 ```bash

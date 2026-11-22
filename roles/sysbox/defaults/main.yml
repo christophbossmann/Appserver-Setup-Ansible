@@ -1,0 +1,28 @@
+---
+# roles/sysbox — Sysbox CE: a container runtime (sysbox-runc) that lets a container run its own
+# Docker WITHOUT being privileged (user namespace: root inside = an unprivileged user on the host).
+# Used for coder workspaces that run `docker compose` (template docker-compose-dev).
+# HOST-GATED: off unless sysbox_enabled is set in host_vars.
+#
+# Not officially supported on Ubuntu 26.04 / Docker 29 (status 2026-11) — DEV first.
+sysbox_enabled: false
+
+sysbox_version: "0.7.1"
+sysbox_deb_url: "https://downloads.nestybox.com/sysbox/releases/v{{ sysbox_version }}/sysbox-ce_{{ sysbox_version }}-0.linux_amd64.deb"
+# Published checksum (docs/user-guide/install-package.md of that release).
+sysbox_deb_sha256: "9d6d5484f980d0a17f86c492c1262015c2afb66280bdb97215b79fde6a0261c5"
+
+# /etc/docker/daemon.json — written here (no other role manages it). bip + default-address-pools
+# are Docker's own defaults, set explicitly: with them present the Sysbox installer does not
+# restart Docker (it would otherwise move docker0 to its own subnet — monitoring scrapes
+# 172.17.0.1). The sysbox-runc runtime entry is added once the package is installed.
+sysbox_docker_bip: "172.17.0.1/16"
+sysbox_docker_address_pools:
+  - { base: "172.17.0.0/16", size: 16 }
+  - { base: "172.18.0.0/15", size: 16 }
+  - { base: "172.20.0.0/14", size: 16 }
+  - { base: "172.24.0.0/13", size: 16 }
+  - { base: "192.168.0.0/16", size: 20 }
+# Extra daemon.json keys if Docker and Sysbox need them (reported for Docker 29, unverified:
+# { "features": { "cdi": false } } when sysbox containers fail with "failed to open OCI spec").
+sysbox_docker_extra_config: {}

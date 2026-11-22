@@ -1,0 +1,16 @@
+# Per-stack settings for compose_stack (see roles/compose_stack/defaults/main.yml).
+# Deployed through roles/coder, not directly (it sets coder_docker_gid + the password switch).
+compose_mode: "0600"   # holds the DB password + OIDC client secret
+# no `networks:` — roles/coder creates the workspace network itself (icc off, fixed subnet)
+dirs:
+  - { path: "{{ coder_dir }}/server-home", owner: "1000", group: "1000", mode: "0700" }   # the image's uid
+  # postgres (alpine, uid 70) takes its data folder over on every start — keep it that way
+  - { path: "{{ coder_db_dir }}/data", owner: "70", mode: "0700" }
+  - /opt/coder/templates
+pull: true
+health_url: "http://127.0.0.1:{{ coder_port }}/healthz"
+health_status: [200]
+health_retries: 30
+health_delay: 3
+status_msg: >-
+  Coder: {{ coder_access_url }} (tailnet) — workspace apps under {{ coder_wildcard_access_url }}

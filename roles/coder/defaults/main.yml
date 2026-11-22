@@ -1,0 +1,48 @@
+---
+# roles/coder — deploys stacks/coder and manages what a plain compose stack can't:
+#   prep       docker group of the host for the server container, owner of the workspace folders,
+#              the workspace network (workspaces isolated from each other)
+#   bootstrap  the first (admin) user + a long-lived token for the coder CLI in the container,
+#              then password login off (OIDC only)
+#   owners     coder_owners as OIDC accounts with the role owner (group sync is Premium)
+#   templates  push stacks/coder/templates/<name>/ when it or its variables changed, remove
+#              coder_templates_absent, create the service workspace when it is missing
+#   cleanup    daily timer: folders of deleted workspaces older than coder_deleted_keep_days
+# Settings (versions, paths, owners): group_vars/all/coder.yml.
+
+# Bootstrap admin (password user, password from the vault). The CLI in the container keeps a
+# long-lived token of it. Password login is off afterwards (coder_enable_password_auth: false) —
+# break-glass: -e coder_enable_password_auth=true, log in as admin, fix, run again.
+coder_bootstrap_username: admin
+coder_bootstrap_password: "{{ vault_coder_admin_password | default('') }}"
+coder_enable_password_auth: false
+coder_bootstrap_email: "coder-admin@{{ global_host }}"
+coder_token_lifetime: 87600h   # 10 years
+
+coder_owners: []
+coder_templates: [docker-dev]
+coder_deleted_keep_days: 7
+coder_oidc_issuer_base: ""
+coder_playwright_mcp_image: "mcr.microsoft.com/playwright/mcp:v0.0.83"
+coder_wsdata_dir: "{{ data_root_dev | default('/srv/dev') }}/coder/wsdata"
+coder_wsdocker_dir: "{{ data_root_dev | default('/srv/dev') }}/coder-docker"
+
+# Workspace network (same values in group_vars/all/coder.yml — roles/hardening reads them there).
+coder_workspace_network: coder_ws
+coder_workspace_subnet: "172.21.0.0/16"
+coder_workspace_ip_range: "172.21.128.0/17"   # workspaces take their address from here
+coder_workspace_bridge: br-coder-ws           # fixed name for the firewall rules (<= 15 chars)
+coder_server_ip: "172.21.0.2"
+coder_pgadmin_ip: "172.21.0.10"                # the service workspace (its apps, pgAdmin)
+# Service workspace (template service-workspace): applications shared by every Coder user
+# (pgAdmin first). The role creates it for coder_services_owner when missing; "" = none.
+coder_services_owner: ""
+coder_services_workspace: services
+coder_services_dir: "{{ data_root_dev | default('/srv/dev') }}/coder/services"
+coder_services_idle_minutes: 60   # stops after this long without use (template default TTL)
+coder_pgadmin_image: "dpage/pgadmin4:{{ pgadmin_version | default('9.16') }}"
+# Templates to remove from coder (e.g. renamed ones) — only when no workspace uses them
+coder_templates_absent: []
+# Replace an existing workspace network that lacks the settings above (stops the running
+# workspaces, starts them again at the end): -e coder_ws_recreate=true
+coder_ws_recreate: false

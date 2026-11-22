@@ -1,0 +1,116 @@
+# EXAMPLE (sanitized) — copy to <private config repo>/group_vars/all/coder.yml and adapt.
+# Real values never go into this public repo; see QUICKSTART.md "2. Private configuration".
+---
+# =============================================================================
+# Coder (stacks/coder + roles/coder) — development workspaces on the host: one Docker
+# container per workspace, VS Code (desktop over `coder ssh`, or in the browser), Claude
+# Code with Remote Control inside. OSS edition (no license).
+#
+# Enable per host:  caddy_services: { coder: internal, coder_envs: external }
+#   coder       the dashboard/IDE/SSH tunnel — INTERNAL (tailnet only), Authentik OIDC login
+#   coder_envs  *.coder-envs.<global_host>: the apps running in workspaces — public behind
+#               Authentik forward-auth; app slugs starting with pub- skip it (really public)
+# Secrets: vault_coder_db_password, vault_authentik_oauth_coder_secret.
+# =============================================================================
+coder_version: "v2.38.6"                       # stable channel; mainline = one minor ahead
+coder_image: "ghcr.io/coder/coder:{{ coder_version }}"
+coder_postgres_image: "postgres:17-alpine"
+
+coder_port: 8097                               # host loopback, Caddy proxies to it (container :7080)
+
+# Data on the dev domain (@dev, snapshots): the server's DB, workspace homes, workspace DBs.
+coder_dir: "{{ data_root_dev }}/coder"
+coder_db_dir: "{{ coder_dir }}/db"
+coder_homes_dir: "{{ coder_dir }}/homes"       # <homes>/<user>/<workspace>  = /home/coder
+coder_wsdb_dir: "{{ coder_dir }}/wsdb"         # <wsdb>/<user>/<workspace>   = the workspace's postgres
+coder_wsdata_dir: "{{ coder_dir }}/wsdata"     # <wsdata>/<user>/<workspace> = /data (app data, parameter Data)
+# Inner docker of docker-compose-dev workspaces (Sysbox): <user>/<workspace> = its /var/lib/docker.
+# Own subvolume WITHOUT snapshots (data_domains: coder_docker) — images are caches.
+coder_wsdocker_dir: "{{ data_root_dev }}/coder-docker"
+
+coder_access_url: "https://{{ svc_edge_host.get('coder', '') }}"
+coder_wildcard_access_url: "*.{{ svc_edge_host.get('coder_envs', '') }}"
+
+# OIDC (Authentik app "coder", authentik_oauth_apps). Password login is switched off once the
+# bootstrap admin exists: roles/coder creates it (admin / vault_coder_admin_password) and logs
+# the coder CLI inside the container in with a long-lived token of it — that is how Ansible
+# manages owners and templates afterwards. Break-glass: -e coder_enable_password_auth=true.
+coder_oidc_issuer: "https://{{ svc_edge_host.get('authentik', '') }}/application/o/coder/"
+coder_oidc_client_id: coder
+coder_oidc_client_secret: "{{ vault_authentik_oauth_coder_secret | default('') }}"
+coder_oidc_sign_in_text: "Login with Authentik"
+
+# Owners (Coder role owner). Group/role sync from Authentik is a Premium feature, so owners are
+# declared here: the account is created as an OIDC user and given the role; the person then
+# logs in with Authentik. Everyone else who may use the Authentik app gets a member account on
+# first login. username: lowercase letters, digits, '-'.
+coder_owners: []
+#  - { username: alice, email: alice@example.com }
+
+# Workspace template(s) pushed from stacks/coder/templates/<name>/ (Terraform).
+# docker-compose-dev needs roles/sysbox (sysbox_enabled) on the host.
+coder_templates: [docker-dev]
+#coder_templates: [docker-dev, docker-compose-dev, service-workspace]   # needs coder_services_owner
+coder_templates_absent: []                       # templates to remove from coder (renamed ones)
+# Service workspace (template service-workspace): applications shared by every Coder user — first
+# the central pgAdmin for the databases of the docker-compose-dev workspaces (desktop mode, no
+# own login, no saved passwords). Only this user can build it; the role creates it when missing.
+# "" = none.
+coder_services_owner: ""
+coder_services_workspace: services
+coder_services_dir: "{{ coder_dir }}/services"   # pgadmin/data + pgadmin/servers.d (entries of the workspaces)
+coder_services_idle_minutes: 60
+coder_pgadmin_image: "dpage/pgadmin4:{{ pgadmin_version }}"
+coder_workspace_image: "codercom/enterprise-base:ubuntu"
+coder_workspace_network: coder_ws                # agents reach the server here (http://coder:7080)
+# The workspace network isolates workspaces from each other (roles/coder creates it with icc
+# off; replacing an existing one: -e coder_ws_recreate=true). Only workspaces <-> coder and the
+# service workspace (pgAdmin) -> :5432 pass (roles/hardening, rules below). Fixed addresses lie outside
+# coder_workspace_ip_range, from which the workspaces get theirs.
+coder_workspace_subnet: "172.21.0.0/16"
+coder_workspace_ip_range: "172.21.128.0/17"
+coder_workspace_bridge: br-coder-ws              # interface name, <= 15 chars
+coder_server_ip: "172.21.0.2"
+coder_pgadmin_ip: "172.21.0.10"
+hardening_docker_bridge_allow: >-
+  {{ [{'bridge': coder_workspace_bridge, 'dst': coder_server_ip},
+      {'bridge': coder_workspace_bridge, 'src': coder_server_ip},
+      {'bridge': coder_workspace_bridge, 'src': coder_pgadmin_ip, 'port': 5432}]
+     if 'coder' in (caddy_services | default({})) else [] }}
+# Playwright MCP for Claude in docker-compose-dev workspaces (browser tests + screenshots,
+# headless Chromium, no GPU): pulled on first use into the workspace's Docker.
+coder_playwright_mcp_image: "mcr.microsoft.com/playwright/mcp:v0.0.83"
+
+# Longer-lived projects whose app does its OWN login against Authentik: in the workspace the
+# port is shared "public" (template parameter "App shares": nothing in front), and here it is
+# declared as an app of its own. Each entry becomes a dedicated
+# Authentik app (authentik_oauth_apps_extra below -> oauth-apps blueprint): client_id
+# coder-<name>, public client (PKCE, no secret) unless confidential: true (then the secret is
+# vault_authentik_oauth_coder_<name>_secret, to be put into the project by hand), redirect URIs
+# = anything on the app's host pub-<port>--main--<workspace>--<owner>.<coder_envs host>.
+# Quick demos need none of this: public-sso / private-sso / private (Authentik / Coder in front).
+coder_oidc_apps: []
+#  - { name: myproj, owner: christoph, workspace: myproj, port: 4000, access_groups: [coder-users] }
+# In the workspace: $OIDC_ISSUER_BASE + <client_id>/ = the issuer (discovery under it).
+coder_oidc_issuer_base: "https://{{ svc_edge_host.get('authentik', '') }}/application/o/"
+authentik_oauth_apps_extra: >-
+  {%- set out = [] -%}
+  {%- for a in coder_oidc_apps | default([]) -%}
+  {%- set host = 'pub-' ~ a.port ~ '--main--' ~ a.workspace ~ '--' ~ a.owner ~ '.' ~ svc_edge_host.get('coder_envs', '') -%}
+  {%- set app = {'name': 'coder-' ~ a.name, 'service': 'coder_envs',
+                 'display_name': a.display_name | default('Coder: ' ~ a.name),
+                 'client_id': 'coder-' ~ a.name,
+                 'client_type': 'confidential' if (a.confidential | default(false)) else 'public',
+                 'access_groups': a.access_groups | default(['coder-users']),
+                 'launch_url': 'https://' ~ host ~ '/',
+                 'redirect_uris': [{'url': '^https://' ~ (host | regex_escape) ~ '/.*$', 'matching_mode': 'regex'}]} -%}
+  {%- if a.confidential | default(false) -%}
+  {%- set _ = app.update({'client_secret': lookup('vars', 'vault_authentik_oauth_coder_' ~ (a.name | replace('-', '_')) ~ '_secret')}) -%}
+  {%- endif -%}
+  {%- set _ = out.append(app) -%}
+  {%- endfor -%}
+  {{ out | to_json }}
+
+# Deleted workspaces: their home/DB folders are renamed to *.deleted-<stamp> and removed by a
+# daily timer after this many days.
+coder_deleted_keep_days: 7

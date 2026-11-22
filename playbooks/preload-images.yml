@@ -34,9 +34,9 @@
     # Optional additional images to bake in, via -e.
     preload_images_extra: []
   pre_tasks:
-    # compose_stack service images (immich, postgres, komodo, pgadmin,
-    # playwright) live in group_vars/all and are AUTO-loaded — nothing to do.
-    # Role-based images (monitoring, n8n, claude_playground, and any role added
+    # compose_stack service images (immich, postgres, komodo, pgadmin, playwright, …)
+    # live in group_vars/all and are AUTO-loaded — nothing to do.
+    # Role-based images (monitoring, n8n, and any role added
     # later) live in roles/<role>/defaults/main.yml, which only load when the
     # role runs — this playbook only runs `docker`. So discover + load exactly
     # those default files that define a *_image var. Nothing to update when a new

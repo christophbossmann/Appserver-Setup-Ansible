@@ -1,7 +1,7 @@
 # =============================================================================
 # host_vars/<inventory_hostname>.yml  (filename = inventory hostname)
 # Host-level config: domain + everything every caddy run needs (ACME/TLS,
-# tunnel, tailscale, users). Auto-loaded, so even a playground-only run is
+# tunnel, tailscale, users). Auto-loaded, so even a single-service run is
 # self-sufficient. Routes live next to each service (roles/*/defaults/caddy_route.yml, stacks/*/caddy_route.yml); selected via caddy_services below.
 # =============================================================================
 
@@ -116,7 +116,7 @@ caddy_manage_ufw: false
 #cloudflared_account_id: "CHANGEME_your_cloudflare_account_id"
 #cloudflared_tunnel_id: "CHANGEME_your_tunnel_uuid"
 
-# === ACTIVATE CLOUDFLARE TUNNEL TEST (playground) ==========================
+# === ACTIVATE CLOUDFLARE TUNNEL ====================================
 # Prereqs on Cloudflare (Zero Trust -> Networks -> Tunnels):
 #   1) Create a tunnel -> copy the connector token
 #   2) API token scopes: Account/Cloudflare Tunnel/Edit + Zone/DNS/Edit + Zone/Zone/Read
@@ -126,8 +126,8 @@ caddy_manage_ufw: false
 #   cloudflared_service_install: true
 #   cloudflared_manage_public_hostnames: true
 #   cloudflare_manage_dns_records: true
-# The playground route already has tunnel_enabled/tunnel_manage_dns set, so it
-# gets a public hostname on the tunnel + a proxied CNAME automatically.
+# A route with tunnel_enabled/tunnel_manage_dns set then gets a public hostname
+# on the tunnel + a proxied CNAME automatically.
 # ==========================================================================
 
 # Tunnel forwards to Caddy on http :80 (Caddy routes + applies basic_auth);
@@ -149,14 +149,7 @@ caddy_services:
   pgadmin: internal
   n8n: external
   webdav_n8n: internal
-  playwright_mcp: internal
-  # Playground deploy environments (one route each). Keep in sync with
-  # playground_environments in the claude_playground role.
-  pg1: external
-  pg2: external
-  pg3: external
-  pg4: external
-  pg5: external
+  playwright_mcp: internal   # optional: browser for AI agents (n8n) over MCP
 
 route_int:
   caddy_tls_mode: inherit

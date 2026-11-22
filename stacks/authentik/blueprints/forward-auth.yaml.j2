@@ -28,7 +28,7 @@ entries:
     id: fa-group-mfa-exempt
     identifiers:
       name: "{{ authentik_mfa_exempt_group | default('mfa-exempt') }}"
-{# Dedicated non-interactive users (e.g. playwright-bot). The blueprint creates the
+{# Dedicated non-interactive users (e.g. a test bot). The blueprint creates the
    user + group membership; the PASSWORD is set out-of-band via the Authentik API
    by roles/authentik_bootstrap (blueprints can't set passwords). #}
 {% for sa in authentik_service_accounts | default([]) %}
@@ -48,6 +48,13 @@ entries:
 {% if sa.mfa_exempt | default(true) %}
         - !Find [authentik_core.group, [name, "{{ authentik_mfa_exempt_group | default('mfa-exempt') }}"]]
 {% endif %}
+{% endfor %}
+{# Removed service accounts (blueprints don't prune). #}
+{% for name in authentik_service_accounts_absent | default([]) %}
+  - model: authentik_core.user
+    state: absent
+    identifiers:
+      username: "{{ name }}"
 {% endfor %}
 {# Human users — declarative + reproducible, never pruned. Password (if any) is set
    INITIAL-ONLY by roles/authentik_bootstrap. Group membership is managed here. #}
@@ -74,7 +81,13 @@ entries:
     identifiers:
       name: "{{ app.name }}"
     attrs:
+{% if app.mode | default('forward_single') == 'forward_domain' %}
+      # Domain-level: ONE provider gates every host under cookie_domain (a wildcard site,
+      # e.g. the coder workspace apps). hostname = the host the outpost callback runs on.
+      mode: forward_domain
+{% else %}
       mode: forward_single
+{% endif %}
       external_host: "https://{{ app.hostname }}"
 {% if app.cookie_domain is defined %}
       # Share the auth cookie across the whole domain so ONE login covers every
@@ -112,6 +125,17 @@ entries:
     attrs:
       enabled: true
 {% endfor %}
+{% endfor %}
+{# Removed forward-auth apps: application + its proxy provider (blueprints don't prune). #}
+{% for name in authentik_forward_auth_apps_absent | default([]) %}
+  - model: authentik_core.application
+    state: absent
+    identifiers:
+      slug: "{{ name }}"
+  - model: authentik_providers_proxy.proxyprovider
+    state: absent
+    identifiers:
+      name: "{{ name }}"
 {% endfor %}
   - model: authentik_outposts.outpost
     identifiers:

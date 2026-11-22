@@ -74,7 +74,7 @@ backup_only: "full"
 
 # Job list — each job is an INDEPENDENT restic snapshot (tag = job name), so you
 # restore per app (backup-restore files <app>). `enabled` (default true) gates a
-# job. Extend with more services (n8n, supabase, ...) as needed.
+# job. Extend with more services (n8n, ...) as needed.
 #
 # CONVENTION: stage every DB dump in a dir named `<app>-db` (NOT `<app>`). The
 # local pull (backup-pull.yml) rsyncs each `path` into a dest subdir named after

@@ -1,0 +1,438 @@
+---
+# ---- prep ------------------------------------------------------------------------------------
+- name: Secrets present
+  ansible.builtin.assert:
+    that:
+      - vault_coder_db_password | default('') | length > 0
+      - vault_authentik_oauth_coder_secret | default('') | length > 0
+      - coder_bootstrap_password | length >= 12
+    fail_msg: >-
+      Coder needs vault_coder_db_password, vault_authentik_oauth_coder_secret and
+      vault_coder_admin_password (>= 12 chars) in the vault (group_vars/all/vault.yml.example).
+
+- name: Docker group of the host (the server container uses the socket)
+  ansible.builtin.getent:
+    database: group
+    key: docker
+
+- name: Docker group id for the compose file
+  ansible.builtin.set_fact:
+    coder_docker_gid: "{{ ansible_facts.getent_group.docker[1] }}"
+
+# The server (uid 1000) creates and renames the per-workspace folders; workspaces run as
+# uid 1000 too, so a home created by the server is theirs.
+- name: Workspace folders owned by uid 1000
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "1000"
+    group: "1000"
+    mode: "0750"
+  loop: [ "{{ coder_homes_dir }}", "{{ coder_wsdb_dir }}", "{{ coder_wsdata_dir }}", "{{ coder_wsdocker_dir }}",
+          "{{ coder_services_dir }}", "{{ coder_services_dir }}/pgadmin",
+          "{{ coder_services_dir }}/pgadmin/data", "{{ coder_services_dir }}/pgadmin/servers.d" ]
+
+# Docker creates a missing bind source as root — a per-user folder (<dir>/<user>) made that way
+# would keep the server (uid 1000) from creating the workspace folders in it. Only this one
+# level; the workspace folders below are the template's business (terraform_data.prepare).
+- name: Per-user workspace folders owned by uid 1000
+  ansible.builtin.command:
+    argv: [find, "{{ coder_homes_dir }}", "{{ coder_wsdb_dir }}", "{{ coder_wsdata_dir }}", "{{ coder_wsdocker_dir }}",
+           -mindepth, "1", -maxdepth, "1", -type, d, "!", -user, "1000", -print, -exec, chown, "1000:1000", "{}", "+"]
+  register: _coder_user_dirs
+  changed_when: _coder_user_dirs.stdout | length > 0
+  check_mode: false
+  when: not ansible_check_mode
+
+# Password login stays on until the bootstrap admin exists (see below), then OIDC only.
+# Asked BEFORE the workspace network: replacing it removes the coder container, and a server
+# that does not answer would look like a fresh install (password login on).
+- name: Does coder already have its first user?
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ coder_port }}/api/v2/users/first"
+    status_code: [200, 404]
+  register: _coder_first_before
+  failed_when: false
+  check_mode: false
+
+- name: Password login switch for the compose file
+  ansible.builtin.set_fact:
+    coder_password_auth_disabled: "{{ not (coder_enable_password_auth | bool) and ((_coder_first_before.status | default(0)) == 200) }}"
+
+# ---- workspace network -----------------------------------------------------------------------
+# Workspaces must not reach each other: their network has inter-container traffic off (icc) and
+# a fixed bridge name; roles/hardening (hardening_docker_bridge_allow) lets through only
+# workspaces <-> coder and the service workspace (pgAdmin) -> :5432. A fixed subnet gives
+# coder and the service workspace fixed addresses; workspaces take theirs from coder_workspace_ip_range.
+# Docker sets all this only when the network is created — an existing one without it is
+# replaced once with -e coder_ws_recreate=true (running workspaces are stopped first and
+# started again at the end of the role).
+- name: Workspace network — current settings
+  ansible.builtin.command: docker network inspect {{ coder_workspace_network }}
+  register: _coder_net
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Workspace network — as wanted?
+  ansible.builtin.set_fact:
+    _coder_net_exists: "{{ _coder_net.rc == 0 }}"
+    _coder_net_ok: >-
+      {%- if _coder_net.rc != 0 -%}false{%- else -%}
+      {%- set n = (_coder_net.stdout | from_json)[0] -%}
+      {%- set o = n.Options | default({}, true) -%}
+      {%- set c = (n.IPAM.Config | default([], true) + [{}]) | first -%}
+      {{ o.get('com.docker.network.bridge.enable_icc') == 'false'
+         and o.get('com.docker.network.bridge.name') == coder_workspace_bridge
+         and c.get('Subnet') == coder_workspace_subnet
+         and c.get('IPRange', '') == coder_workspace_ip_range }}
+      {%- endif -%}
+
+- name: Workspace network — replace only with the switch
+  ansible.builtin.assert:
+    that: not (_coder_net_exists | bool) or (_coder_net_ok | bool) or (coder_ws_recreate | bool)
+    fail_msg: >-
+      {{ coder_workspace_network }} exists without the isolation settings (icc off, bridge
+      {{ coder_workspace_bridge }}, subnet {{ coder_workspace_subnet }}, range
+      {{ coder_workspace_ip_range }}). Replacing it cuts coder and every workspace off for a few
+      minutes: run again with -e coder_ws_recreate=true (running workspaces are stopped first
+      and started again at the end).
+
+- name: Replace the workspace network
+  when: (_coder_net_exists | bool) and not (_coder_net_ok | bool) and (coder_ws_recreate | bool) and not ansible_check_mode
+  block:
+    - name: Workspaces in coder
+      ansible.builtin.command: docker exec coder coder list --all -o json
+      register: _coder_ws_list
+      changed_when: false
+
+    - name: Running ones (started again at the end)
+      ansible.builtin.set_fact:
+        _coder_ws_running: >-
+          {{ (_coder_ws_list.stdout | from_json)
+             | selectattr('latest_build.status', 'equalto', 'running')
+             | map(attribute='owner_name')
+             | zip((_coder_ws_list.stdout | from_json)
+                   | selectattr('latest_build.status', 'equalto', 'running')
+                   | map(attribute='name'))
+             | map('join', '/') | list }}
+
+    - name: Stop them (their containers go; homes and data stay)
+      ansible.builtin.command:
+        argv: [docker, exec, coder, coder, stop, "{{ item }}", --yes]
+      loop: "{{ _coder_ws_running }}"
+      changed_when: true
+
+    # the coder container is created again by the stack below (with its fixed address)
+    - name: Remove the coder container
+      ansible.builtin.command: docker rm -f coder
+      changed_when: true
+
+    - name: Containers still on the network
+      ansible.builtin.command: >-
+        docker network inspect {{ coder_workspace_network }}
+        --format '{% raw %}{{range .Containers}}{{.Name}} {{end}}{% endraw %}'
+      register: _coder_net_left
+      changed_when: false
+
+    - name: Disconnect them
+      ansible.builtin.command:
+        argv: [docker, network, disconnect, -f, "{{ coder_workspace_network }}", "{{ item }}"]
+      loop: "{{ _coder_net_left.stdout.split() }}"
+      changed_when: true
+
+    - name: Remove the old network
+      ansible.builtin.command: docker network rm {{ coder_workspace_network }}
+      changed_when: true
+
+- name: Create the workspace network
+  ansible.builtin.command:
+    argv: [docker, network, create, --driver, bridge,
+           --subnet, "{{ coder_workspace_subnet }}", --ip-range, "{{ coder_workspace_ip_range }}",
+           -o, com.docker.network.bridge.enable_icc=false,
+           -o, "com.docker.network.bridge.name={{ coder_workspace_bridge }}",
+           "{{ coder_workspace_network }}"]
+  when: not (_coder_net_ok | bool) and (not (_coder_net_exists | bool) or (coder_ws_recreate | bool))
+  changed_when: true
+
+- name: Coder stack
+  ansible.builtin.include_role:
+    name: compose_stack
+  vars:
+    stack: coder
+
+# ---- bootstrap -------------------------------------------------------------------------------
+- name: Bootstrap the first user
+  when: not ansible_check_mode
+  block:
+    - name: First user present now? (waits for the server to answer)
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ coder_port }}/api/v2/users/first"
+        status_code: [200, 404]
+      register: _coder_first
+      retries: 20
+      delay: 3
+      until: _coder_first.status | default(0) in [200, 404]
+
+    - name: Create the bootstrap admin (the CLI is then logged in with a short session)
+      when: _coder_first.status == 404
+      ansible.builtin.shell: |
+        set -euo pipefail
+        docker exec coder coder login http://localhost:7080 \
+          --first-user-username '{{ coder_bootstrap_username }}' \
+          --first-user-email '{{ coder_bootstrap_email }}' \
+          --first-user-password "$PW" \
+          --first-user-trial=false
+      args: { executable: /bin/bash }
+      environment:
+        PW: "{{ coder_bootstrap_password }}"
+      no_log: true
+      changed_when: true
+
+    # The login session above expires; the CLI keeps a long-lived admin token instead
+    # (CODER_MAX_ADMIN_TOKEN_LIFETIME raised in the compose file). A marker in the server home
+    # records that it was done (survives restarts and upgrades, not a rebuild).
+    - name: Long-lived token for the CLI already set?
+      ansible.builtin.command: docker exec coder test -f /home/coder/.config/coderv2/ansible-token
+      register: _coder_tok_marker
+      changed_when: false
+      failed_when: false
+
+    - name: Log the CLI in with a long-lived admin token
+      when: _coder_tok_marker.rc != 0
+      ansible.builtin.shell: |
+        set -euo pipefail
+        C="docker exec coder coder"
+        TOKEN=$($C tokens create --name ansible --lifetime '{{ coder_token_lifetime }}')
+        $C login http://localhost:7080 --token "$TOKEN"
+        docker exec coder touch /home/coder/.config/coderv2/ansible-token
+      args: { executable: /bin/bash }
+      no_log: true
+      changed_when: true
+
+    - name: The CLI in the container is logged in
+      ansible.builtin.command: docker exec coder coder whoami
+      register: _coder_whoami
+      changed_when: false
+      failed_when: false
+
+    - name: Fail with a hint when it is not
+      ansible.builtin.assert:
+        that: _coder_whoami.rc == 0
+        fail_msg: >-
+          coder has users, but the CLI in the container is not logged in (its home
+          {{ coder_dir }}/server-home lost?). Log it in with a token of an owner:
+          docker exec -it coder coder login http://localhost:7080  — see roles/coder/README.md.
+
+    - name: Password login off now that the admin exists
+      when: not (coder_enable_password_auth | bool) and not (coder_password_auth_disabled | bool)
+      block:
+        - name: Switch
+          ansible.builtin.set_fact:
+            coder_password_auth_disabled: true
+
+        - name: Coder stack again (OIDC only)
+          ansible.builtin.include_role:
+            name: compose_stack
+          vars:
+            stack: coder
+
+# ---- owners ----------------------------------------------------------------------------------
+- name: Owners
+  when: not ansible_check_mode and (coder_owners | length > 0)
+  block:
+    - name: Users in coder
+      ansible.builtin.command: docker exec coder coder users list -o json
+      register: _coder_users_raw
+      changed_when: false
+
+    - name: Existing usernames and their roles
+      ansible.builtin.set_fact:
+        _coder_users: >-
+          {{ dict((_coder_users_raw.stdout | from_json) | map(attribute='username')
+             | zip((_coder_users_raw.stdout | from_json) | map(attribute='roles')
+                   | map('map', attribute='name') | map('list'))) }}
+
+    - name: Create missing owners as OIDC accounts (they log in with Authentik)
+      ansible.builtin.command:
+        argv: [docker, exec, coder, coder, users, create, --username, "{{ item.username }}",
+               --email, "{{ item.email }}", --login-type, oidc]
+      loop: "{{ coder_owners }}"
+      loop_control: { label: "{{ item.username }}" }
+      when: item.username not in _coder_users
+      changed_when: true
+
+    - name: Role owner
+      ansible.builtin.command:
+        argv: [docker, exec, coder, coder, users, edit-roles, "{{ item.username }}", --roles, owner]
+      loop: "{{ coder_owners }}"
+      loop_control: { label: "{{ item.username }}" }
+      when: "'owner' not in (_coder_users[item.username] | default([]))"
+      changed_when: true
+
+# ---- templates -------------------------------------------------------------------------------
+- name: Template files on the host
+  ansible.builtin.copy:
+    src: "{{ role_path }}/../../stacks/coder/templates/{{ item }}/"
+    dest: "/opt/coder/templates/{{ item }}/"
+    owner: root
+    group: root
+    mode: "0644"
+    directory_mode: "0755"
+  loop: "{{ coder_templates }}"
+  register: _coder_tpl_files
+
+- name: Template variables on the host (a change triggers a push)
+  ansible.builtin.copy:
+    dest: "/opt/coder/templates/{{ item }}.vars"
+    mode: "0644"
+    content: |
+      homes_dir={{ coder_homes_dir }}
+      wsdb_dir={{ coder_wsdb_dir }}
+      workspace_image={{ coder_workspace_image }}
+      network={{ coder_workspace_network }}
+      oidc_issuer_base={{ coder_oidc_issuer_base }}
+      docker_dir={{ coder_wsdocker_dir }}
+      data_dir={{ coder_wsdata_dir }}
+      playwright_mcp_image={{ coder_playwright_mcp_image }}
+      apps_domain={{ svc_edge_host.get('coder_envs', '') }}
+      services_owner={{ coder_services_owner }}
+      pgadmin_dir={{ (coder_services_dir ~ '/pgadmin') if (coder_services_owner | length > 0) else '' }}
+      pgadmin_ip={{ coder_pgadmin_ip }}
+      pgadmin_image={{ coder_pgadmin_image }}
+  loop: "{{ coder_templates }}"
+  register: _coder_tpl_vars
+
+- name: Templates known to coder
+  ansible.builtin.command: docker exec coder coder templates list -o json
+  register: _coder_tpl_list
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Push changed or missing templates
+  ansible.builtin.shell: |
+    set -euo pipefail
+    args=()
+    while IFS= read -r kv; do [ -n "$kv" ] && args+=(--variable "$kv"); done < /opt/coder/templates/{{ item }}.vars
+    docker exec coder coder templates push '{{ item }}' -d '/templates/{{ item }}' --yes "${args[@]}"
+  args: { executable: /bin/bash }
+  loop: "{{ coder_templates }}"
+  loop_control: { index_var: _i }
+  when: >-
+    (_coder_tpl_files.results[_i] is changed) or (_coder_tpl_vars.results[_i] is changed)
+    or (item not in (_coder_tpl_list.stdout | default('') | regex_findall('"name":\s*"([^"]+)"')))
+  changed_when: true
+
+# Templates no longer wanted (e.g. renamed) — coder refuses while a workspace still uses one.
+- name: Remove templates in coder_templates_absent
+  ansible.builtin.command:
+    argv: [docker, exec, coder, coder, templates, delete, "{{ item }}", --yes]
+  loop: "{{ coder_templates_absent }}"
+  when:
+    - not ansible_check_mode
+    - item in (_coder_tpl_list.stdout | default('') | regex_findall('"name":\s*"([^"]+)"'))
+  changed_when: true
+
+# ---- service workspace -----------------------------------------------------------------------
+# Applications shared by every Coder user (template service-workspace): it stops when nobody used
+# it for coder_services_idle_minutes (default TTL; Coder extends it while an app is in use), and
+# it is created for coder_services_owner when missing (started by the creation, then idle-stop).
+- name: Service workspace
+  when: "'service-workspace' in coder_templates and not ansible_check_mode"
+  block:
+    - name: Service workspace — templates and workspaces in coder
+      ansible.builtin.shell: |
+        set -euo pipefail
+        docker exec coder coder templates list -o json
+        echo '---'
+        docker exec coder coder list --all -o json
+      args: { executable: /bin/bash }
+      register: _coder_svc_state
+      changed_when: false
+
+    - name: Service workspace — current state
+      ansible.builtin.set_fact:
+        _coder_svc_ttl_ms: >-
+          {{ (_coder_svc_state.stdout.split('---')[0] | from_json | map(attribute='Template')
+              | selectattr('name', 'equalto', 'service-workspace')
+              | map(attribute='default_ttl_ms') | first | default(0)) | int }}
+        _coder_svc_ws: >-
+          {{ _coder_svc_state.stdout.split('---')[1] | from_json
+             | selectattr('owner_name', 'equalto', coder_services_owner)
+             | selectattr('name', 'equalto', coder_services_workspace) | list }}
+
+    - name: Service workspace — exists / outdated?
+      ansible.builtin.set_fact:
+        _coder_svc_exists: "{{ _coder_svc_ws | length > 0 }}"
+        _coder_svc_outdated: "{{ (_coder_svc_ws | length > 0) and (_coder_svc_ws[0].outdated | default(false) | bool) }}"
+
+    - name: Service workspace — idle stop (template default TTL)
+      ansible.builtin.command:
+        argv: [docker, exec, coder, coder, templates, edit, service-workspace,
+               --default-ttl, "{{ coder_services_idle_minutes }}m", --yes]
+      when: (_coder_svc_ttl_ms | int) != (coder_services_idle_minutes | int) * 60000
+      changed_when: true
+
+    - name: Service workspace — create it for {{ coder_services_owner }}
+      ansible.builtin.command:
+        argv: [docker, exec, coder, coder, create,
+               "{{ coder_services_owner }}/{{ coder_services_workspace }}",
+               --template, service-workspace, --yes]
+      when: not (_coder_svc_exists | bool)
+      changed_when: true
+
+    # no work of its own lives there (only the apps' data folders on the host) — it follows the
+    # template right away (`coder update` starts it with the new version; idle stop follows)
+    - name: Service workspace — update to the current template version
+      ansible.builtin.command:
+        argv: [docker, exec, coder, coder, update,
+               "{{ coder_services_owner }}/{{ coder_services_workspace }}"]
+      when: _coder_svc_outdated | bool
+      changed_when: true
+
+# ---- cleanup of deleted workspaces -----------------------------------------------------------
+- name: Cleanup service + timer
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    mode: "0644"
+  loop: [coder-deleted-cleanup.service, coder-deleted-cleanup.timer]
+  register: _coder_units
+
+- name: Cleanup timer on
+  ansible.builtin.systemd:
+    name: coder-deleted-cleanup.timer
+    enabled: true
+    state: started
+    daemon_reload: "{{ _coder_units is changed }}"
+
+# ---- password login really off ---------------------------------------------------------------
+# Whatever path the run took (fresh install, network replacement, ...): once the admin exists,
+# the server must offer OIDC only.
+- name: Login methods the server offers
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ coder_port }}/api/v2/users/authmethods"
+    return_content: true
+  register: _coder_authmethods
+  retries: 10
+  delay: 3
+  until: _coder_authmethods.status == 200
+  when: not ansible_check_mode and not (coder_enable_password_auth | bool)
+
+- name: Password login is off
+  ansible.builtin.assert:
+    that: not (_coder_authmethods.json.password.enabled | bool)
+    fail_msg: >-
+      coder still offers password login although coder_enable_password_auth is false —
+      check CODER_DISABLE_PASSWORD_AUTH in the coder stack's docker-compose.yml and run the
+      coder tag again.
+  when: not ansible_check_mode and not (coder_enable_password_auth | bool)
+
+# ---- after a network replacement -------------------------------------------------------------
+- name: Start the workspaces stopped for the network replacement
+  ansible.builtin.command:
+    argv: [docker, exec, coder, coder, start, "{{ item }}", --yes]
+  loop: "{{ _coder_ws_running | default([]) }}"
+  changed_when: true
+  when: not ansible_check_mode

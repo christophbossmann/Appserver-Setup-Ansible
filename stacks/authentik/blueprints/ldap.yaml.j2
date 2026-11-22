@@ -83,6 +83,17 @@ entries:
 {% endif %}
 {% endif %}
 {% endfor %}
+{# Removed LDAP apps: application + provider (blueprints don't prune). #}
+{% for name in authentik_ldap_apps_absent | default([]) %}
+  - model: authentik_core.application
+    state: absent
+    identifiers:
+      slug: "ldap-{{ name }}"
+  - model: authentik_providers_ldap.ldapprovider
+    state: absent
+    identifiers:
+      name: "LDAP {{ name }}"
+{% endfor %}
   # ONE outpost serving ALL providers (differentiated by base_dn).
   - model: authentik_outposts.outpost
     id: outpost-ldap

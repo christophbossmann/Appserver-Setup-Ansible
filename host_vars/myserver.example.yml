@@ -1,7 +1,7 @@
 # =============================================================================
 # host_vars/myserver.yml  (filename = inventory hostname)
 # Host-level config: domain + everything every caddy run needs (ACME/TLS,
-# tunnel, tailscale, users). Auto-loaded, so even a playground-only run is
+# tunnel, tailscale, users). Auto-loaded, so even a single-service run is
 # self-sufficient. Routes live next to each service (roles/*/defaults/caddy_route.yml, stacks/*/caddy_route.yml); selected via caddy_services below.
 # =============================================================================
 
@@ -119,7 +119,7 @@ cloudflared_prune_public_hostnames: false
 cloudflared_account_id: "changeme"  # CHANGE BEFORE GOLIVE!!
 cloudflared_tunnel_id: "changeme"  # CHANGE BEFORE GOLIVE!!
 
-# === ACTIVATE CLOUDFLARE TUNNEL TEST (playground) ==========================
+# === ACTIVATE CLOUDFLARE TUNNEL ====================================
 # Prereqs on Cloudflare (Zero Trust -> Networks -> Tunnels):
 #   1) Create a tunnel -> copy the connector token
 #   2) API token scopes: Account/Cloudflare Tunnel/Edit + Zone/DNS/Edit + Zone/Zone/Read
@@ -129,6 +129,6 @@ cloudflared_tunnel_id: "changeme"  # CHANGE BEFORE GOLIVE!!
 #   cloudflared_service_install: true
 #   cloudflared_manage_public_hostnames: true
 #   cloudflare_manage_dns_records: true
-# The playground route already has tunnel_enabled/tunnel_manage_dns set, so it
-# gets a public hostname on the tunnel + a proxied CNAME automatically.
+# A route with tunnel_enabled/tunnel_manage_dns set then gets a public hostname
+# on the tunnel + a proxied CNAME automatically.
 # ==========================================================================

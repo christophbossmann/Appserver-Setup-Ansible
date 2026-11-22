@@ -50,18 +50,6 @@ fi
 # --- generators ---------------------------------------------------------------
 gen_hex()  { openssl rand -hex "$1"; }                                    # $1 bytes -> 2*$1 hex chars
 gen_pw()   { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c "$1"; }   # alphanumeric password
-gen_sb_jwt() {                                                             # HS256 JWT signed with jwt_secret
-  python3 - "$1" "$2" <<'PY'
-import sys, hmac, hashlib, base64, json, time
-role, secret = sys.argv[1], sys.argv[2]
-b = lambda x: base64.urlsafe_b64encode(x).rstrip(b'=').decode()
-now = int(time.time()); exp = now + 10*365*24*3600
-h = b(json.dumps({"alg":"HS256","typ":"JWT"}, separators=(',',':')).encode())
-p = b(json.dumps({"role":role,"iss":"supabase","iat":now,"exp":exp}, separators=(',',':')).encode())
-s = b(hmac.new(secret.encode(), f"{h}.{p}".encode(), hashlib.sha256).digest())
-print(f"{h}.{p}.{s}")
-PY
-}
 
 declare -a ORDER
 declare -A V
@@ -76,7 +64,7 @@ put vault_grafana_admin_password        "$(gen_pw 20)"
 put vault_nextcloud_admin_password      "$(gen_pw 24)"
 put vault_immich_admin_password         "$(gen_pw 20)"
 put vault_komodo_init_admin_password    "$(gen_pw 30)"
-put vault_supabase_dashboard_password   "$(gen_pw 20)"
+put vault_coder_admin_password          "$(gen_pw 30)"
 put vault_pgadmin_password              "$(gen_pw 15)"
 
 # --- Database passwords (random, url-safe hex) ---
@@ -86,11 +74,12 @@ put vault_authentik_postgres_password   "$(gen_hex 24)"
 put vault_immich_db_password            "$(gen_hex 24)"
 put vault_nextcloud_db_password         "$(gen_hex 24)"
 put vault_komodo_database_password      "$(gen_hex 24)"
-put vault_supabase_postgres_password    "$(gen_hex 24)"
+put vault_coder_db_password             "$(gen_hex 24)"
 
 # --- Authentik OIDC client secrets (both sides configured by Ansible) ---
 put vault_authentik_oauth_grafana_secret   "$(gen_hex 32)"
 put vault_authentik_oauth_headplane_secret "$(gen_hex 32)"
+put vault_authentik_oauth_coder_secret     "$(gen_hex 32)"
 put vault_authentik_oauth_immich_secret    "$(gen_hex 32)"
 put vault_authentik_oauth_komodo_secret    "$(gen_hex 32)"
 put vault_authentik_oauth_nextcloud_secret "$(gen_hex 32)"
@@ -99,7 +88,6 @@ put vault_authentik_oauth_pgadmin_secret   "$(gen_hex 32)"
 # --- Signing / encryption keys + API tokens (machine) ---
 put vault_authentik_secret_key          "$(gen_hex 32)"
 put vault_authentik_bootstrap_token     "api-token-$(gen_hex 24)"
-put vault_authentik_playwright_password "$(gen_hex 24)"
 put vault_immich_uploader_jwt_secret    "$(gen_hex 32)"
 put vault_komodo_passkey                "$(gen_hex 32)"
 # LOSING vault_restic_password = LOSING ALL BACKUPS — keep a copy OUTSIDE this repo.
@@ -108,25 +96,12 @@ put vault_restic_password               "$(gen_hex 24)"
 # --- acme-dns API keys (Caddy X-Api-Key; 40 hex like the accounts expect) ---
 put vault_acme_dns_dev_password         "$(gen_hex 20)"
 put vault_acme_dns_int_password         "$(gen_hex 20)"
+put vault_acme_dns_coder_envs_password  "$(gen_hex 20)"
 
 # --- admin_user OS password salt: FIXED CONSTANT (not random). A salt need not be secret;
 #     it just has to be STABLE so the sha512_crypt hash is deterministic across runs (else
 #     Ansible re-hashes every deploy). MUST be <=16 chars, alphabet ./0-9A-Za-z. ---
 put vault_admin_user_salt               "s9Kd2Lp7Qm4Wx1Zr"
-
-# --- Supabase (self-host). Enc-key lengths follow common self-host defaults; if a
-#     fresh Supabase rejects one, adjust the length here. jwt_secret is generated
-#     first so the anon/service_role JWTs can be derived from it. ---
-SB_JWT="$(gen_hex 32)"
-put vault_supabase_jwt_secret           "$SB_JWT"
-put vault_supabase_secret_key_base      "$(gen_hex 32)"
-put vault_supabase_realtime_enc_key     "$(gen_hex 16)"
-put vault_supabase_pg_meta_crypto_key   "$(gen_hex 16)"
-put vault_supabase_vault_enc_key        "$(gen_hex 16)"
-put vault_supabase_s3_access_key_id     "$(gen_hex 10)"
-put vault_supabase_s3_access_key_secret "$(gen_hex 20)"
-put vault_supabase_anon_key             "$(gen_sb_jwt anon "$SB_JWT")"
-put vault_supabase_service_role_key     "$(gen_sb_jwt service_role "$SB_JWT")"
 
 # =============================================================================
 # write out

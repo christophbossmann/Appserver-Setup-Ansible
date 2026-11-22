@@ -374,6 +374,24 @@
     - caddy_tls_mode == 'acme_dns'
     - _acme_dns_creds_raw.content is defined
 
+# A self-hosted acme-dns with registration off only knows DECLARED accounts
+# (roles/acme_dns_bootstrap). One declared after the credentials file was first written
+# (a new wildcard on an existing server) is added to the file here — /register would 404.
+- name: Add declared acme-dns accounts missing from the credentials file
+  ansible.builtin.set_fact:
+    _acme_dns_seed_added: "{{ _missing }}"
+    _acme_dns_creds: >-
+      {{ (_acme_dns_creds | default({}))
+         | combine(dict(_missing | zip(_missing | map('extract', caddy_acme_dns_seed_credentials)))) }}
+  vars:
+    _missing: >-
+      {{ caddy_acme_dns_seed_credentials.keys() | list
+         | reject('in', (_acme_dns_creds | default({})).keys() | list) | list }}
+  no_log: true
+  when:
+    - caddy_tls_mode == 'acme_dns'
+    - caddy_acme_dns_seed_credentials | default({}) | length > 0
+
 # goacmedns reads server_url from each entry in the JSON.
 # If it is absent (credentials registered without this field) the
 # plugin constructs an empty URL → 'unsupported protocol scheme'.
@@ -557,6 +575,7 @@
   when:
     - caddy_tls_mode == 'acme_dns'
     - (_acme_dns_new_domains | default([]) | length > 0) or (_acme_dns_creds_needs_server_url | default(false))
+      or (_acme_dns_seed_added | default([]) | length > 0)
 
 # Trust but verify: the pause above only proves the user pressed Enter, not
 # that the CNAME is correct. Dig it and compare against the registered

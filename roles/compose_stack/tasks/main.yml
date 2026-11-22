@@ -144,6 +144,9 @@
 
 # Headplane's config template reads a controller-cached API key. Re-run the
 # idempotent bootstrap here so a headplane-only deploy also provisions that key.
+# No `always` on the include itself: it inherits the headplane invocation's tags, so it
+# runs with headplane — and not in runs that leave headplane out (e.g. --tags base, where
+# headscale is not up yet). apply/always: the included tasks run whenever the include does.
 - name: Bootstrap Headscale before deploying Headplane
   ansible.builtin.include_role:
     name: headscale_bootstrap
@@ -152,7 +155,6 @@
   when:
     - stack == 'headplane'
     - "'headscale' in (caddy_services | default({}))"
-  tags: [always]
 
 # ==========================================================
 # Config files (templates *.j2 / plain files)

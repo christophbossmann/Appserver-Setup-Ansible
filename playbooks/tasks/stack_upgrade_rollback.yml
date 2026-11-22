@@ -9,7 +9,7 @@
 # The new image may have migrated the files — put the copy taken before the upgrade back.
 # The upgraded state is kept next to it as .failed-<ts> for inspection.
 - name: Stop the containers before restoring the state
-  ansible.builtin.command: "docker stop {{ _svc.containers | join(' ') }}"
+  ansible.builtin.command: "docker stop {{ (_svc.stop | default(_svc.containers)) | join(' ') }}"
   changed_when: true
   failed_when: false
   when: _svc.state_paths | default([]) | length > 0

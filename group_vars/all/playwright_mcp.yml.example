@@ -1,7 +1,9 @@
 # EXAMPLE (sanitized) — copy to <private config repo>/group_vars/all/playwright_mcp.yml and adapt.
 # Real values never go into this public repo; see QUICKSTART.md "2. Private configuration".
 ---
-# Playwright MCP stack defaults (was roles/playwright_mcp/defaults/main.yml).
+# Playwright MCP (stacks/playwright_mcp) — OPTIONAL: a browser an AI agent drives over MCP
+# (SSE), e.g. n8n's MCP Client Tool -> http://playwright-mcp:3000/sse; noVNC view on
+# playwright.<internal_host>. Enable per host: caddy_services: { playwright_mcp: internal }.
 # Digest pin: no <service>_version var here on purpose — @sha256 pins don't fit
 # the repo:tag scheme. Bump by replacing the digest in the full _image var.
 playwright_mcp_image: "ghcr.io/xtr-dev/mcp-playwright-novnc@sha256:e42bfafecd753042a2e67b6c6c034bc8de0426589bd36b2ab0ec69618e2a661e"

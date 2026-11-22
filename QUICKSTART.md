@@ -121,15 +121,6 @@ Two interactive moments on a first run:
 The run only goes green once certificates exist and every route in
 `caddy_services` answers over HTTPS.
 
-Optional, same host or another one:
-
-```bash
-ansible-playbook playbooks/server-playground.yml --limit <your_host>
-```
-
-(The playground pauses for a one-time `claude.ai` login via
-`docker exec -it claude-ctl claude`.)
-
 ## 6. Day-2 operations
 
 ```bash

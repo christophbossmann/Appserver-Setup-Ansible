@@ -132,14 +132,27 @@ http://:{{ caddy_metrics_port }} {
             reverse_proxy {{ pp.upstream }}
         }
 {% endfor %}
+{% set fa_host_re = site.caddy_forward_auth_except_host_regexp | default('') %}
+{% if fa_except | length > 0 or fa_host_re | length > 0 %}
 {% if fa_except | length > 0 %}
         # Listed path prefixes BYPASS Authentik (they carry their own auth, e.g.
-        # API keys/tokens for apps/playgrounds); only the remaining (UI) paths are
+        # API keys/tokens for apps); only the remaining (UI) paths are
         # SSO-gated. Keep this in sync with the upstream's API routes.
         @fa_bypass path {{ fa_except | join(' ') }}
         handle @fa_bypass {
             reverse_proxy {{ site.caddy_upstream }}
         }
+{% endif %}
+{% if fa_host_re | length > 0 %}
+        # Hostnames matching this regexp BYPASS Authentik — deliberately public hosts
+        # under a forward-auth wildcard site (e.g. pub-* workspace apps).
+        # (vars_regexp on the host placeholder: Go removes Host from the header map, so a
+        # header matcher never sees it)
+        @fa_bypass_host vars_regexp {http.request.host} {{ fa_host_re }}
+        handle @fa_bypass_host {
+            reverse_proxy {{ site.caddy_upstream }}
+        }
+{% endif %}
         handle {
             reverse_proxy /outpost.goauthentik.io/* {{ caddy_authentik_outpost }}
             forward_auth {{ caddy_authentik_outpost }} {

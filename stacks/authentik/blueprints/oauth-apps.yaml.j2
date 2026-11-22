@@ -60,7 +60,13 @@ entries:
         # Nextcloud (user_oidc --mapping-avatar=picture). Only when set.
         if a.get("picture"):   claims["picture"] = a["picture"]
         return claims
-{% for app in authentik_oauth_apps | default([]) if app.name in (caddy_services | default({})) %}
+{# app.service: the caddy_services key the app belongs to (default: its own name) — e.g. the
+   shared OIDC client of the coder workspace apps belongs to coder_envs. #}
+{# authentik_oauth_apps_extra: apps DERIVED elsewhere (e.g. coder_oidc_apps in coder.yml), as a
+   list or its JSON. #}
+{% set _extra = authentik_oauth_apps_extra | default([]) %}
+{% if _extra is string %}{% set _extra = (_extra | trim or '[]') | from_json %}{% endif %}
+{% for app in (authentik_oauth_apps | default([])) + _extra if (app.service | default(app.name)) in (caddy_services | default({})) %}
 {% if app.group_map is defined %}
   # Per-app group claim: emit a `groups` claim that TRANSLATES the user's Authentik
   # group memberships to what THIS app expects (e.g. nextcloud-admins -> admin, the
@@ -106,9 +112,13 @@ entries:
     identifiers:
       name: "{{ app.name }}"
     attrs:
-      client_type: confidential
+      # public = no client secret, the app proves itself with PKCE (for clients whose code
+      # can't keep a secret, e.g. apps built in coder workspaces)
+      client_type: {{ app.client_type | default('confidential') }}
       client_id: "{{ app.client_id }}"
+{% if app.client_secret is defined %}
       client_secret: "{{ app.client_secret }}"
+{% endif %}
       # Authentik 2026.x requires the allowed grant types explicitly; empty = all
       # rejected ("Invalid grant_type"). Standard OIDC web app: code + refresh.
       grant_types:
@@ -119,7 +129,12 @@ entries:
       signing_key: !Find [authentik_crypto.certificatekeypair, [name, "authentik Self-signed Certificate"]]
       redirect_uris:
 {% for uri in app.redirect_uris %}
+{% if uri is mapping %}
+        # {url, matching_mode: strict|regex} — regex for a whole family of hosts
+        - { matching_mode: {{ uri.matching_mode | default('strict') }}, url: '{{ uri.url }}' }
+{% else %}
         - { matching_mode: strict, url: "{{ uri }}" }
+{% endif %}
 {% endfor %}
       property_mappings:
         - !Find [authentik_providers_oauth2.scopemapping, [managed, "goauthentik.io/providers/oauth2/scope-openid"]]

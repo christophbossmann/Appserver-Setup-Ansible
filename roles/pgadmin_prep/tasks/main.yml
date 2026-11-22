@@ -1,13 +1,13 @@
 ---
 # Restrict pgadmin's bridge networks to the ones that ACTUALLY exist at deploy time.
 #
-# pgadmin joins OTHER stacks' DB networks (authentik_default, supabase_default, …, via
+# pgadmin joins OTHER stacks' DB networks (authentik_default, …, via
 # pgadmin_extra_networks) so you can browse all DBs from one UI. On a PARTIAL deploy —
-# e.g. a business host that never runs supabase — some of those networks don't exist, and
+# e.g. a host without some of those stacks — some of those networks don't exist, and
 # a compose `external: true` network that is missing fails the container at `up`. Filtering
 # to existing networks makes pgadmin fail-soft: it bridges whatever is actually deployed,
 # with no per-host pgadmin_extra_networks override. (Stack order guarantees the owners —
-# authentik, supabase — run before pgadmin, so their nets exist by now if selected.)
+# e.g. authentik — run before pgadmin, so their nets exist by now if selected.)
 - name: List existing docker networks
   ansible.builtin.command: docker network ls --format '{{ "{{.Name}}" }}'
   register: _pg_nets

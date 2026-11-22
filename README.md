@@ -9,8 +9,8 @@ and the *same* variables.
 > an Ansible control node — you run them from your existing workstation/controller.
 
 The flagship stack is [n8n](https://n8n.io) (workflow automation) with PostgreSQL,
-pgAdmin, Grafana/Prometheus monitoring, Komodo container management, a Playwright
-browser agent, a sandboxed Claude AI playground, and a Caddy reverse proxy — but every
+pgAdmin, Grafana/Prometheus monitoring, Komodo container management and a Caddy
+reverse proxy — but every
 piece is a self-contained role or compose stack you can mix and match.
 
 **New here?** → [QUICKSTART.md](QUICKSTART.md)  ·  **Backup / restore / upgrade?** → [QUICKSTART.md § Maintenance tasks](QUICKSTART.md#7-maintenance-tasks)  ·  **Adding a service?** → [stacks/README.md](stacks/README.md)
@@ -58,7 +58,6 @@ profiles in host_vars). The application configuration does not change.
 ├── inventory.ini.example           # → ../ansible-private/inventory.ini (see QUICKSTART §2)
 ├── playbooks/
 │   ├── server-all.yml              # the full application host (apps + edge)
-│   ├── server-playground.yml       # Claude AI playground (can share a host with the above)
 │   ├── server-base.yml             # hardening + users + docker + tailscale + caddy
 │   ├── server-proxy.yml            # cloudflared + Caddy proxy host (no apps)
 │   ├── backup-pull.yml             # OPS: pull a local backup to the controller
@@ -70,6 +69,8 @@ profiles in host_vars). The application configuration does not change.
 │                                   #   (everything here is PRODUCTION; no test roles)
 ├── stacks/<name>/                  # generic compose services, deployed by the
 │                                   #   compose_stack role (postgres, komodo, pgadmin, …)
+├── legacy/                         # retired modules kept for their ideas, never deployed
+│                                   #   (Claude playground, playwright_mcp — see legacy/README.md)
 ├── group_vars/all/                 # TEMPLATES only — real files live in ../ansible-private/
 │   ├── <service>.yml.example       # per-service config (sanitized)
 │   ├── vault.yml.example           # template for vault.yml (ALL secrets, vault_* convention)
@@ -142,8 +143,7 @@ single run touches.** Three independent decisions:
   see [stacks/README.md](stacks/README.md).
 - **Dedicated roles** — services with real lifecycle logic that a generic deployer
   shouldn't fake: n8n (brain seeding, fresh-install DB reset), monitoring (dashboard
-  provisioning), cockpit (apt/systemd, not docker), claude_playground (sandboxed AI
-  runtime behind a root broker).
+  provisioning), cockpit (apt/systemd, not docker).
 
 ---
 
@@ -258,7 +258,8 @@ Dedicated roles:
 | `box_restore` | Opt-in in a `server-all` run: immich / nextcloud / authentik state from the Storage Box (see *Rebuild from the Storage Box*) |
 | `backup_restic` | Nightly cloud backup (restic over rclone) |
 | `cockpit` | Cockpit web console (apt/systemd) |
-| `claude_playground` | Sandboxed Claude Code runtime: rootless Docker, root broker (`playgroundctl`), public demo route, WebDAV for workspace + memory files |
+| `sysbox` | Sysbox runtime: Docker inside coder workspaces without privileges (template `docker-compose-dev`); host-gated by `sysbox_enabled` — see [roles/sysbox/README.md](roles/sysbox/README.md) |
+| `coder` | [Coder](https://coder.com) dev workspaces (stacks/coder): bootstrap admin, owners, template push, cleanup of deleted workspaces — see [roles/coder/README.md](roles/coder/README.md) |
 | `caddy` | Caddy reverse proxy: TLS modes, xcaddy DNS plugins (the package is then put on hold — new releases come in via `host-upgrade.yml`), route resolver, acme-dns registration/seeding, certificate gates |
 | `caddy_post_check` | End-to-end HTTP checks of every routed hostname after deployment |
 | `cloudflare_dns` | Cloudflare DNS records via API (tunnel CNAMEs) |
@@ -271,7 +272,8 @@ Compose stacks (`stacks/<name>/`, deployed by `compose_stack`):
 | `postgres` | Shared PostgreSQL backend (loopback-only, shared `backend` network, never auto-pulled) |
 | `pgadmin` | pgAdmin 4 with auto-registered Postgres server |
 | `komodo` | [Komodo](https://komo.do) container/deployment management (Core + Periphery + FerretDB) |
-| `playwright_mcp` | Playwright MCP server with noVNC browser view |
+| `playwright_mcp` | Optional: Playwright MCP server (a browser AI agents drive, e.g. n8n's MCP Client Tool) with a noVNC view |
+| `coder` | Coder server + its postgres; workspace template `templates/docker-dev` (Docker container per workspace, VS Code in the browser, Claude Code with Remote Control, optional postgres per workspace). Deployed through roles/coder |
 
 ---
 

@@ -1,0 +1,30 @@
+# Two routes for coder (both to the same server):
+#   coder       dashboard, IDE, `coder ssh` tunnel, login — INTERNAL (tailnet). Coder does its
+#               own OIDC login against Authentik, so no forward-auth here.
+#   coder_envs  *.coder-envs.<base>: apps running in workspaces (<app>--<agent>--<ws>--<user>.).
+#               Public, but behind Authentik forward-auth (one domain-level provider,
+#               authentik_forward_auth_apps: coder-envs). Hosts starting with pub- skip it:
+#               public on purpose, incl. apps that log in against Authentik themselves
+#               (template parameter "App shares", coder_oidc_apps).
+#               Its own wildcard certificate via acme-dns (the profile's *.<base> wildcard
+#               does not cover a second level) -> declared account in acme_dns_accounts +
+#               one-time CNAME _acme-challenge.coder-envs.<base> -> <subdomain>.<acme domain>.
+#               DNS: that record makes coder-envs.<base> an existing name, so the *.<base>
+#               wildcard no longer answers below it (RFC 4592) -> a record of its own:
+#               *.coder-envs.<base>  CNAME  <the target of *.<base>>  (e.g. the origin name).
+caddy_route_coder:
+  name: coder
+  hostname_label: coder
+  caddy_upstream: "127.0.0.1:{{ coder_port }}"
+  healthcheck_status_codes: [200, 302, 307]
+
+caddy_route_coder_envs:
+  name: coder-envs
+  depends_service: coder
+  hostname_label: "*.coder-envs"
+  caddy_upstream: "127.0.0.1:{{ coder_port }}"
+  caddy_tls_mode: acme_dns
+  caddy_forward_auth: true
+  # pub- = public on purpose (incl. apps that log in against Authentik themselves)
+  caddy_forward_auth_except_host_regexp: "^pub-"
+  healthcheck_skip: true   # a wildcard has no single host to check

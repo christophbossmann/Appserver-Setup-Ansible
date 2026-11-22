@@ -30,6 +30,8 @@
 #              the service beyond "the container is up" (also run after a rollback)
 #   state_paths host dirs holding file-based state (sqlite …): the containers are stopped
 #              and the dirs copied (reflink) before the upgrade and put back on a rollback.
+#   stop       containers to stop for that copy (default: containers) — e.g. a stack's own
+#              small database next to the app
 #              Not for postgres-backed apps — those have their own playbook with PITR.
 upgrade_catalog:
   # --- the server itself: packages (Docker, Tailscale, Ubuntu), Caddy, reboot ---------------
@@ -183,6 +185,19 @@ upgrade_catalog:
       # 2xx/3xx (the UI may redirect to its login) — a refused port or 5xx fails
       - "curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:{{ headplane_port | default(8093) }}/admin/ | grep -qE '^[23]'"
   # --- file-based state: generic playbook + state copy --------------------------------------
+  coder:
+    playbook: stack-upgrade.yml
+    images: [ghcr.io/coder/coder]
+    var: coder_version
+    file: coder.yml
+    role: coder            # not the bare stack: the role sets the docker gid + password switch
+    containers: [coder]
+    stop: [coder, coder-postgres]
+    verify:
+      - "curl -sf -m 5 -o /dev/null http://127.0.0.1:{{ coder_port | default(8097) }}/healthz"
+    # its own small postgres: stopped with the stack and copied (reflink) — coder migrates its
+    # schema on start, a rollback puts the old database back
+    state_paths: ["{{ coder_db_dir | default('/srv/dev/coder/db') }}/data"]
   headscale:
     playbook: stack-upgrade.yml
     images: [ghcr.io/juanfont/headscale]

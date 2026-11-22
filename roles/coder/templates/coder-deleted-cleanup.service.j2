@@ -1,0 +1,9 @@
+# Managed by Ansible (roles/coder). Folders of deleted workspaces (renamed by the template to
+# <user>/<workspace>.deleted-<stamp>) are removed {{ coder_deleted_keep_days }} days later. The
+# rename sets the folder's ctime, so ctime = the deletion.
+[Unit]
+Description=Remove folders of coder workspaces deleted more than {{ coder_deleted_keep_days }} days ago
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/find {{ coder_homes_dir }} {{ coder_wsdb_dir }} {{ coder_wsdata_dir }} {{ coder_wsdocker_dir }} -mindepth 2 -maxdepth 2 -type d -name '*.deleted-*' -ctime +{{ coder_deleted_keep_days | int - 1 }} -print -exec rm -rf {} +

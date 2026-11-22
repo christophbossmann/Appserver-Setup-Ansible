@@ -79,7 +79,7 @@
 
     # ---- file-based state: stop, copy, (the upgrade below starts the new image) ------------
     - name: Stop the containers for a consistent state copy
-      ansible.builtin.command: "docker stop {{ _svc.containers | join(' ') }}"
+      ansible.builtin.command: "docker stop {{ (_svc.stop | default(_svc.containers)) | join(' ') }}"
       changed_when: true
       when: _svc.state_paths | default([]) | length > 0
 
