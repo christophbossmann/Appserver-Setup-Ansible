@@ -92,10 +92,13 @@
       ansible.builtin.set_fact:
         _hs_users_with_key: "{{ (((_hs_pak_raw.stdout | trim) or 'null') | from_json or []) | map(attribute='user.name') | list | unique }}"
 
+    # The server user's key carries the host's tag (tailscale_node_tag): a node enrolled with it
+    # is tagged from the start (roles/tailscale_enrol also tags an existing node).
     - name: Create a reusable pre-auth key (no cached one, or headscale has none — e.g. after a rebuild)
       ansible.builtin.command: >-
         docker exec headscale headscale preauthkeys create
         --user {{ _hs_uid[item.item] }} --reusable --expiration {{ headscale_preauthkey_expiration }}
+        {{ ('--tags ' ~ tailscale_node_tag) if (item.item == (headscale_server_enrol_user | default('server')) and (tailscale_node_tag | default('') | length > 0)) else '' }}
       loop: "{{ _hs_keystat.results }}"
       loop_control: { label: "{{ item.item }}" }
       when: (not item.stat.exists) or (item.item not in _hs_users_with_key)
@@ -175,7 +178,8 @@
           or _hs_pol.rc != 0
           or not ((_hs_pol.stdout | default('') | trim).startswith('{'))
           or (_hs_pol.stdout | default('') | trim | regex_replace('\\s', '')) == '{}'
-        - (_hs_pol.stdout | default('') | trim | regex_replace('\\s', '')) != (headscale_policy | to_json | regex_replace('\\s', ''))
+        # compared with sorted keys — the policy is written with to_nice_json (sorted)
+        - (_hs_pol.stdout | default('') | trim | regex_replace('\\s', '')) != (headscale_policy | to_json(sort_keys=True) | regex_replace('\\s', ''))
 
     - name: Policy
       ansible.builtin.debug:

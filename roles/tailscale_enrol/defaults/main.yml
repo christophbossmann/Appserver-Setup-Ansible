@@ -27,3 +27,15 @@ tailscale_enrol_user: "{{ headscale_server_enrol_user | default('server') }}"
 
 # Extra `tailscale up` args (mirrors the tailscale role's knob).
 tailscale_enrol_extra_args: "{{ tailscale_extra_args | default('') }}"
+
+# JOINING another host's tailnet (setup profiles: vpn_controller != this host): the node enrols
+# at tailscale_login_server with a ONE-TIME pre-auth key that this role creates on that host's
+# headscale (delegate_to), tagged tailscale_node_tag. A node that sits in another tailnet than
+# its profile says (profile change) is logged out and enrolled again.
+tailscale_join_key_expiration: 1h
+# Stacks of an own headscale that a joining host stops (data stays, e.g. for a PROD test).
+tailscale_join_retire_stacks: [headplane, headscale]
+# After joining: assert that this host and its controller do NOT reach each other over the
+# tailnet (policy: tagged servers start no connections) — TCP to this port, both directions.
+tailscale_join_isolation_check: true
+tailscale_join_isolation_port: 443

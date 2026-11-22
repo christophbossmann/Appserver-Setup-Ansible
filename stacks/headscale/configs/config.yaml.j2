@@ -62,18 +62,11 @@ dns:
 {% endfor %}
     split: {}
   search_domains: []
-  # SELF-HOSTED internal DNS: resolve this host's internal (.int) service names to
-  # its OWN Headscale IP, served by MagicDNS to this net's clients (so internal
-  # names no longer need to live in public DNS). Empty = off (current). Populate at
-  # cutover: each { name, type: A, value: <this host's headscale IP> }.
-  extra_records:
-{% for r in headscale_dns_extra_records | default([]) %}
-    - name: "{{ r.name }}"
-      type: "{{ r.type | default('A') }}"
-      value: "{{ r.value }}"
-{% else %}
-    []
-{% endfor %}
+  # SELF-HOSTED internal DNS: the internal (.int) service names of every host in this tailnet ->
+  # its tailnet IP, served by MagicDNS to the clients (internal names are not in public DNS).
+  # A FILE, written by roles/headscale_int_dns (also from the run of a host that joined this
+  # tailnet); headscale watches it and reloads on change — no restart.
+  extra_records_path: /etc/headscale/{{ headscale_dns_records_file | default('extra-records.json') }}
 
 # ACL policy: in headscale's database (editable in Headplane), seeded / enforced from the repo by
 # roles/headscale_bootstrap (headscale_policy, headscale_policy_enforce). mode file + empty path =

@@ -1,9 +1,18 @@
 ---
-# Self-enrol the co-located node into its OWN headscale via the loopback control URL,
-# using the reusable pre-auth key that headscale_bootstrap cached on the controller.
-# No-op when the node is already logged in (steady state) or when disabled.
-- name: Co-located tailscale self-enrol
+# Enrol this host's tailscale client into the tailnet of its setup profile (vpn_controller):
+#   - its OWN co-located headscale (vpn_controller == this host, or no profile): via the loopback
+#     control URL with the reusable pre-auth key headscale_bootstrap cached on the controller
+#   - ANOTHER host's headscale (a dev_setup host joins PROD): at tailscale_login_server with a
+#     one-time pre-auth key created on that headscale, tagged tailscale_node_tag
+# A node already logged in to the RIGHT control server is left alone (steady state). A node in
+# another tailnet (profile change) is logged out first and enrolled again.
+- name: Tailscale enrolment
   when: tailscale_self_enrol | bool
+  vars:
+    _ts_ctrl: "{{ vpn_controller | default(inventory_hostname) }}"
+    _ts_colocated: "{{ _ts_ctrl == inventory_hostname }}"
+    _ts_want_url: "{{ tailscale_enrol_control_url if (_ts_colocated | bool) else tailscale_login_server }}"
+    _ts_prefix: "{{ vpn_ipv4_prefix | default(headscale_ipv4_prefix) }}"
   block:
     - name: Check current Tailscale login status
       ansible.builtin.command: tailscale status
@@ -12,119 +21,250 @@
       failed_when: false
       check_mode: false
 
-    - name: Determine whether the node is already logged in
+    - name: Control server the node uses now
+      ansible.builtin.shell: |
+        tailscale debug prefs 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("ControlURL") or "")'
+      register: _ts_cur_url
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Decide what to do
       ansible.builtin.set_fact:
         _ts_enrol_logged_in: "{{ _ts_enrol_status.rc == 0 and 'Logged out' not in _ts_enrol_status.stdout }}"
+        # own headscale: the loopback or its public URL are both "the right tailnet"
+        _ts_right_tailnet: >-
+          {{ (_ts_cur_url.stdout | trim | regex_replace('/+$', ''))
+             in ([_ts_want_url] + ([tailscale_login_server | default('')] if (_ts_colocated | bool) else []))
+                | map('regex_replace', '/+$', '') | list }}
 
-    - name: Node already logged in — leave it as-is (no self-enrol)
+    - name: Steady state / pending switch
+      ansible.builtin.set_fact:
+        _ts_ok_now: "{{ (_ts_enrol_logged_in | bool) and (_ts_right_tailnet | bool) }}"
+        # --check never switches tailnets: everything after the enrolment is skipped then
+        _ts_check_pending: "{{ ansible_check_mode and not ((_ts_enrol_logged_in | bool) and (_ts_right_tailnet | bool)) }}"
+
+    - name: Node already in its tailnet — leave it as-is
       ansible.builtin.debug:
-        msg: "Tailscale already logged in on {{ inventory_hostname }} — keeping it (no self-enrol)."
-      when: _ts_enrol_logged_in | bool
+        msg: "Tailscale on {{ inventory_hostname }} is logged in to {{ _ts_want_url }} — keeping it."
+      when: _ts_ok_now | bool
 
-    - name: Self-enrol the node (not logged in)
-      when: not (_ts_enrol_logged_in | bool)
+    - name: "--check: this run WOULD move the node"
+      ansible.builtin.debug:
+        msg: >-
+          Tailscale on {{ inventory_hostname }} is at '{{ _ts_cur_url.stdout | trim }}' — the real run
+          logs it out and enrols it at {{ _ts_want_url }} ({{ 'own headscale' if (_ts_colocated | bool)
+          else _ts_ctrl ~ "'s tailnet, " ~ (tailscale_node_tag | default('no tag')) }}).
+      when: _ts_check_pending | bool
+
+    - name: Enrol the node (not logged in, or in another tailnet)
+      when:
+        - not (_ts_ok_now | bool)
+        - not ansible_check_mode
       block:
-        - name: Locate the cached reusable pre-auth key on the controller
-          ansible.builtin.stat:
-            path: "{{ (headscale_keys_dir ~ '/' ~ inventory_hostname ~ '/' ~ tailscale_enrol_user ~ '.preauthkey') | expanduser }}"
-          delegate_to: localhost
-          become: false
-          register: _ts_enrol_keyfile
-
-        - name: Fail clearly if the pre-auth key is missing
-          ansible.builtin.assert:
-            that: _ts_enrol_keyfile.stat.exists
-            fail_msg: >-
-              tailscale_self_enrol=true but no pre-auth key at
-              {{ headscale_keys_dir }}/{{ inventory_hostname }}/{{ tailscale_enrol_user }}.preauthkey
-              on the controller. It is created by headscale_bootstrap — run that role
-              (tag headscale) first, or check headscale_server_enrol_user.
-            quiet: true
-
-        - name: Read the pre-auth key from the controller
-          ansible.builtin.set_fact:
-            _ts_enrol_key: "{{ lookup('file', (headscale_keys_dir ~ '/' ~ inventory_hostname ~ '/' ~ tailscale_enrol_user ~ '.preauthkey') | expanduser) | trim }}"
-          no_log: true
-
         - name: Ensure tailscaled is running
           ansible.builtin.systemd:
             name: tailscaled
             enabled: true
             state: started
 
-        # Loopback control URL -> needs neither Caddy nor DNS; this is what lets the
-        # step run BEFORE Caddy and still give tailscale0 an IP for the .int binds.
-        - name: tailscale up (co-located headscale via loopback)
+        # profile change: the node is logged in to ANOTHER control server — out of that tailnet
+        - name: Log out of the other tailnet ({{ _ts_cur_url.stdout | trim }})
+          ansible.builtin.command: tailscale logout
+          when: _ts_enrol_logged_in | bool
+          changed_when: true
+
+        # --- own co-located headscale: cached reusable key, loopback -------------------------
+        - name: Own headscale — cached reusable pre-auth key
+          when: _ts_colocated | bool
+          block:
+            - name: Locate the cached reusable pre-auth key on the controller
+              ansible.builtin.stat:
+                path: "{{ (headscale_keys_dir ~ '/' ~ inventory_hostname ~ '/' ~ tailscale_enrol_user ~ '.preauthkey') | expanduser }}"
+              delegate_to: localhost
+              become: false
+              register: _ts_enrol_keyfile
+
+            - name: Fail clearly if the pre-auth key is missing
+              ansible.builtin.assert:
+                that: _ts_enrol_keyfile.stat.exists
+                fail_msg: >-
+                  No pre-auth key at
+                  {{ headscale_keys_dir }}/{{ inventory_hostname }}/{{ tailscale_enrol_user }}.preauthkey
+                  on the controller. It is created by headscale_bootstrap — run that role
+                  (tag headscale) first, or check headscale_server_enrol_user.
+                quiet: true
+
+            - name: Read the pre-auth key from the controller
+              ansible.builtin.set_fact:
+                _ts_enrol_key: "{{ lookup('file', (headscale_keys_dir ~ '/' ~ inventory_hostname ~ '/' ~ tailscale_enrol_user ~ '.preauthkey') | expanduser) | trim }}"
+              no_log: true
+
+        # --- another host's headscale: a one-time key, created there, tagged -----------------
+        - name: Another host's headscale — one-time key
+          when: not (_ts_colocated | bool)
+          block:
+            - name: Users of {{ _ts_ctrl }}'s headscale
+              ansible.builtin.command: docker exec headscale headscale users list -o json
+              delegate_to: "{{ _ts_ctrl }}"
+              register: _ts_ctrl_users
+              changed_when: false
+
+            - name: One-time pre-auth key on {{ _ts_ctrl }} ({{ tailscale_node_tag | default('no tag') }})
+              ansible.builtin.command:
+                argv: "{{ ['docker', 'exec', 'headscale', 'headscale', 'preauthkeys', 'create',
+                           '--user', (((_ts_ctrl_users.stdout | trim) or '[]') | from_json
+                                      | selectattr('name', 'equalto', tailscale_enrol_user) | map(attribute='id') | first | string),
+                           '--expiration', tailscale_join_key_expiration]
+                          + (['--tags', tailscale_node_tag] if (tailscale_node_tag | default('') | length > 0) else []) }}"
+              delegate_to: "{{ _ts_ctrl }}"
+              register: _ts_join_key
+              changed_when: true
+              no_log: true
+
+            - name: The one-time key
+              ansible.builtin.set_fact:
+                _ts_enrol_key: "{{ _ts_join_key.stdout_lines | last | trim }}"
+              no_log: true
+
+        # --reset: the prefs of the previous login (e.g. advertised exit node) do not block the
+        # new `up`; the exit node is set again below. timeout: never hang the run.
+        - name: tailscale up ({{ _ts_want_url }})
           ansible.builtin.command: >
-            tailscale up
-            --login-server={{ tailscale_enrol_control_url }}
+            timeout 120 tailscale up --reset
+            --login-server={{ _ts_want_url }}
             --authkey={{ _ts_enrol_key }}
             {{ tailscale_enrol_extra_args }}
           register: _ts_enrol_up
           changed_when: true
           no_log: true
 
-        - name: Wait for tailscale0 to get an IPv4
+    # ---- after the enrolment (skipped in --check while a switch is pending) -------------------
+    - name: After the enrolment
+      when: not (_ts_check_pending | bool)
+      block:
+        # Do NOT let this role return until tailscale0 actually holds an IP inside the tailnet's
+        # range: after a FRESH enrol the first netmap can lag; after a headscale REBUILD (wiped
+        # DB, tailscaled state kept) the node re-registers within ~60-90s. The internal-DNS
+        # convergence (headscale_int_dns, next) derives the .int records from the node lists —
+        # guaranteeing the IP here removes the race that left them EMPTY.
+        - name: Wait until tailscale0 holds an IP inside the tailnet's range ({{ _ts_prefix }})
           ansible.builtin.command: tailscale ip -4
-          register: _ts_enrol_ip
+          register: _ts_enrol_prefix_ip
           changed_when: false
           check_mode: false   # read-only query
-          retries: 6
-          delay: 3
-          until: _ts_enrol_ip.rc == 0 and (_ts_enrol_ip.stdout | trim) | length > 0
-
-        - name: Show the enrolled Tailscale IP
-          ansible.builtin.debug:
-            msg: "Self-enrolled {{ inventory_hostname }} into its co-located headscale — tailscale0 = {{ _ts_enrol_ip.stdout | trim }}."
-
-    # BOTH paths converge here. Do NOT let this role return until tailscale0 actually
-    # holds an IP inside THIS host's headscale prefix. Two reasons this is not optional:
-    #   1. FRESH enrol: `tailscale up` returns as soon as the node is authorised, but the
-    #      first netmap (which carries the assigned IP) can lag; the 6x3s wait above only
-    #      checks for ANY non-empty IP.
-    #   2. REBUILD: headscale's DB was wiped but tailscaled's local state persisted, so
-    #      the node reports "already logged in" (stale session) and skips the enrol block
-    #      entirely — yet it must still RE-REGISTER against the new headscale before it
-    #      regains an in-prefix IP, observed to take ~60-90s.
-    # The one-pass internal-DNS convergence (headscale_int_dns, next role) derives the
-    # .int extra_records from exactly this IP. Guaranteeing it here removes the race that
-    # left extra_records EMPTY -> .int names broken until a manual re-run.
-    - name: Wait until tailscale0 holds an IP inside this host's headscale prefix
-      ansible.builtin.command: tailscale ip -4
-      register: _ts_enrol_prefix_ip
-      changed_when: false
-      check_mode: false   # read-only query
-      failed_when: false
-      retries: "{{ tailscale_enrol_ip_retries | default(40) }}"
-      delay: "{{ tailscale_enrol_ip_delay | default(3) }}"
-      until: >-
-        ((_ts_enrol_prefix_ip.stdout_lines | default([]) | first | default(''))
-         | ansible.utils.ipaddr(headscale_ipv4_prefix)) | default('', true) | length > 0
-
-    - name: Fail clearly if the node never joined its headscale prefix
-      ansible.builtin.assert:
-        that:
-          - >-
+          failed_when: false
+          retries: "{{ tailscale_enrol_ip_retries | default(40) }}"
+          delay: "{{ tailscale_enrol_ip_delay | default(3) }}"
+          until: >-
             ((_ts_enrol_prefix_ip.stdout_lines | default([]) | first | default(''))
-             | ansible.utils.ipaddr(headscale_ipv4_prefix)) | default('', true) | length > 0
-        fail_msg: >-
-          Node did not obtain an IP inside {{ headscale_ipv4_prefix }} after
-          ~{{ (tailscale_enrol_ip_retries | default(40)) * (tailscale_enrol_ip_delay | default(3)) }}s
-          (tailscale ip -4 = '{{ _ts_enrol_prefix_ip.stdout | default('') | trim }}'). Headscale may be
-          down or the pre-auth key invalid — the .int convergence would derive empty records.
-        quiet: true
+             | ansible.utils.ipaddr(_ts_prefix)) | default('', true) | length > 0
 
-    # Exit node (headscale_exit_node, roles/headscale_bootstrap): offer / stop offering this node
-    # as the tailnet's internet exit. The policy's autoApprovers approve the route; the firewall
-    # rule for the forwarded traffic is roles/hardening's.
-    - name: Does this node offer itself as exit node?
-      ansible.builtin.shell: |
-        tailscale debug prefs 2>/dev/null | python3 -c 'import json,sys; r=json.load(sys.stdin).get("AdvertiseRoutes") or []; print("yes" if "0.0.0.0/0" in r else "no")'
-      register: _ts_exit
-      changed_when: false
-      check_mode: false
+        - name: Fail clearly if the node never joined the tailnet's range
+          ansible.builtin.assert:
+            that:
+              - >-
+                ((_ts_enrol_prefix_ip.stdout_lines | default([]) | first | default(''))
+                 | ansible.utils.ipaddr(_ts_prefix)) | default('', true) | length > 0
+            fail_msg: >-
+              Node did not obtain an IP inside {{ _ts_prefix }} after
+              ~{{ (tailscale_enrol_ip_retries | default(40)) * (tailscale_enrol_ip_delay | default(3)) }}s
+              (tailscale ip -4 = '{{ _ts_enrol_prefix_ip.stdout | default('') | trim }}'). Headscale may be
+              down or the pre-auth key invalid — the .int convergence would derive empty records.
+            quiet: true
 
-    - name: "Exit node: {{ 'offer' if (headscale_exit_node | default(false) | bool) else 'stop offering' }}"
-      ansible.builtin.command: "tailscale set --advertise-exit-node={{ (headscale_exit_node | default(false) | bool) | lower }}"
-      changed_when: true
-      when: (_ts_exit.stdout | trim == 'yes') != (headscale_exit_node | default(false) | bool)
+        # This server's tag (tailscale_node_tag, host_vars) on its node — the policy restricts
+        # tagged servers and lets only the controller's tag approve its exit node, so the tag is
+        # set BEFORE the exit node is offered below. A joined node got it with its key; this also
+        # covers an older node. Sets the tags to exactly this one; no-op when already carried.
+        - name: Nodes of the tailnet's headscale ({{ _ts_ctrl }})
+          ansible.builtin.command: docker exec headscale headscale nodes list -o json
+          delegate_to: "{{ _ts_ctrl }}"
+          register: _ts_tag_nodes
+          changed_when: false
+          check_mode: false
+
+        - name: This node
+          ansible.builtin.set_fact:
+            _ts_my_ip: "{{ _ts_enrol_prefix_ip.stdout_lines | first }}"
+            _ts_me: >-
+              {{ (((_ts_tag_nodes.stdout | default('') | trim) or '[]') | from_json or [])
+                 | selectattr('ip_addresses', 'contains', _ts_enrol_prefix_ip.stdout_lines | first) | first | default({}) }}
+
+        - name: Tag this node ({{ tailscale_node_tag | default('') }})
+          ansible.builtin.command:
+            argv: [docker, exec, headscale, headscale, nodes, tag, -i, "{{ _ts_me.id }}", -t, "{{ tailscale_node_tag }}"]
+          delegate_to: "{{ _ts_ctrl }}"
+          when:
+            - tailscale_node_tag | default('') | length > 0
+            - _ts_me.id is defined
+            - (_ts_me.tags | default([], true)) != [tailscale_node_tag]
+          changed_when: true
+
+        # Exit node (headscale_exit_node, profile): offer / stop offering this node as the
+        # tailnet's internet exit. The policy's autoApprovers approve the route (only the
+        # controller's tag); the firewall rule for the forwarded traffic is roles/hardening's.
+        - name: Does this node offer itself as exit node?
+          ansible.builtin.shell: |
+            tailscale debug prefs 2>/dev/null | python3 -c 'import json,sys; r=json.load(sys.stdin).get("AdvertiseRoutes") or []; print("yes" if "0.0.0.0/0" in r else "no")'
+          register: _ts_exit
+          changed_when: false
+          check_mode: false
+
+        - name: "Exit node: {{ 'offer' if (headscale_exit_node | default(false) | bool) else 'stop offering' }}"
+          ansible.builtin.command: "tailscale set --advertise-exit-node={{ (headscale_exit_node | default(false) | bool) | lower }}"
+          changed_when: true
+          when: (_ts_exit.stdout | trim == 'yes') != (headscale_exit_node | default(false) | bool)
+
+        # ---- joined another tailnet: no own headscale, isolation from the controller ----------
+        - name: Joined {{ _ts_ctrl }}'s tailnet
+          when: not (_ts_colocated | bool)
+          block:
+            - name: Own headscale / headplane stacks present?
+              ansible.builtin.stat:
+                path: "/opt/{{ item }}/docker-compose.yml"
+              loop: "{{ tailscale_join_retire_stacks }}"
+              register: _ts_retire
+
+            # stopped, not deleted: their data stays (a PROD test brings the own headscale back)
+            - name: Stop the own headscale / headplane (this host is in {{ _ts_ctrl }}'s tailnet)
+              ansible.builtin.command:
+                cmd: docker compose stop
+                chdir: "/opt/{{ item.item }}"
+              loop: "{{ _ts_retire.results }}"
+              loop_control:
+                label: "{{ item.item }}"
+              register: _ts_retire_stop
+              changed_when: "'Stopped' in (_ts_retire_stop.stderr | default(''))"
+              when: item.stat.exists
+
+            - name: Tailnet IP of {{ _ts_ctrl }}
+              ansible.builtin.set_fact:
+                _ts_iso_ctrl: >-
+                  {{ ((((_ts_tag_nodes.stdout | default('') | trim) or '[]') | from_json or [])
+                      | selectattr('name', 'equalto', hostvars[_ts_ctrl].tailscale_node_name | default(_ts_ctrl | lower | replace('_', '-')))
+                      | map(attribute='ip_addresses') | map('first') | list | last) | default('', true) }}
+              when: tailscale_join_isolation_check | bool
+
+            # TCP connect over the tailnet; the policy must drop it (tagged servers start nothing).
+            # rc 0 = connected = BAD.
+            - name: "Isolation: this host must NOT reach {{ _ts_ctrl }} ({{ _ts_iso_ctrl | default('') }}:{{ tailscale_join_isolation_port }})"
+              ansible.builtin.shell: "timeout 5 bash -c '</dev/tcp/{{ _ts_iso_ctrl }}/{{ tailscale_join_isolation_port }}' 2>/dev/null"
+              args: { executable: /bin/bash }
+              register: _ts_iso_out
+              changed_when: false
+              failed_when: _ts_iso_out.rc == 0
+              check_mode: false
+              when:
+                - tailscale_join_isolation_check | bool
+                - _ts_iso_ctrl | default('') | length > 0
+
+            - name: "Isolation: {{ _ts_ctrl }} must NOT reach this host ({{ _ts_my_ip }}:{{ tailscale_join_isolation_port }})"
+              ansible.builtin.shell: "timeout 5 bash -c '</dev/tcp/{{ _ts_my_ip }}/{{ tailscale_join_isolation_port }}' 2>/dev/null"
+              args: { executable: /bin/bash }
+              delegate_to: "{{ _ts_ctrl }}"
+              register: _ts_iso_in
+              changed_when: false
+              failed_when: _ts_iso_in.rc == 0
+              check_mode: false
+              when: tailscale_join_isolation_check | bool

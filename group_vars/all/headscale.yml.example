@@ -130,3 +130,6 @@ headscale_exit_node: true
 # auto-approved) is written only when there is none yet; true = the repo version on every run.
 # headscale_policy_enforce: false
 # headscale_policy: { acls: [...], autoApprovers: { exitNode: ["server@"] } }
+# Stricter, with tagged servers (tailscale_node_tag per host, e.g. "tag:prod" / "tag:dev"; the
+# role tags the server's node): people's devices reach everything, the servers start nothing
+# of their own (also not to each other) — see roles/headscale_bootstrap/defaults/main.yml.

@@ -13,6 +13,14 @@ headscale_exit_node: false
 # (restore_apps=headscale:RESTORE) puts it back.
 headscale_policy_mode: database
 headscale_policy_enforce: false
+# A stricter policy with tagged servers (tailscale_node_tag in host_vars: servers start no
+# connections of their own, only the controller's tag approves its exit node):
+#   headscale_policy:
+#     tagOwners: { "tag:prod": ["server@"], "tag:dev": ["server@"] }
+#     acls:
+#       - { action: accept, src: ["autogroup:member"], dst: ["*:*"] }
+#       - { action: accept, src: ["autogroup:member"], dst: ["autogroup:internet:*"] }
+#     autoApprovers: { exitNode: ["{{ tailscale_node_tag }}"] }
 headscale_policy:
   acls:
     # everyone in the tailnet reaches everything in it (as before) ...

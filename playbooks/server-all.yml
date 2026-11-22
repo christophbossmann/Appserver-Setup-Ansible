@@ -108,20 +108,18 @@
     # The core (authentik, immich, nextcloud, headscale, monitoring, …) is not gated.
     - { role: n8n, tags: [n8n], when: "'n8n' in (caddy_services | default({}))" }
     - { role: compose_stack, vars: { stack: dozzle }, tags: [platform, dozzle] }   # container dashboard (live logs/actions)
-    - { role: headscale_int_dns, tags: [platform, headscale] }   # derive .int extra_records from caddy_services (BEFORE the stack renders config.yaml)
-    - { role: compose_stack, vars: { stack: headscale }, tags: [platform, headscale] }   # self-hosted Tailscale control server (per-host isolated tailnet)
-    - { role: headscale_bootstrap, tags: [platform, headscale] }   # declarative users + reusable pre-auth keys + headplane API key
-    - { role: tailscale_enrol, tags: [platform, headscale, tailscale] }   # co-located node self-enrols into its own headscale (loopback) BEFORE caddy -> .int binds converge in one pass (gated by tailscale_self_enrol)
-    # One-pass convergence of the self-hosted internal DNS: on a FRESH install the node
-    # is NOT enrolled when headscale_int_dns first runs (no headscale IP yet) -> empty .int
-    # extra_records. Now that tailscale_enrol has joined the node, RE-derive the records and
-    # re-render + restart headscale so .int names resolve within the SAME run. Idempotent
-    # no-op on an already-enrolled host (records unchanged -> no restart). require_ip=true:
-    # the node just enrolled, so WAIT for its tailnet IP before deriving (avoids a race
-    # where `tailscale ip -4` still lags -> empty records -> .int broken until a re-run).
+    # Headscale + Headplane only on a host that runs its own tailnet (vpn_is_controller, setup
+    # profile); a host that joins another one's tailnet runs neither (tailscale_enrol retires them).
+    - { role: headscale_int_dns, tags: [platform, headscale] }   # the .int records file exists BEFORE headscale starts (first pass)
+    - { role: compose_stack, vars: { stack: headscale }, tags: [platform, headscale], when: "vpn_is_controller | default(true) | bool" }   # self-hosted Tailscale control server
+    - { role: headscale_bootstrap, tags: [platform, headscale], when: "vpn_is_controller | default(true) | bool" }   # declarative users + reusable pre-auth keys + headplane API key + policy
+    - { role: tailscale_enrol, tags: [platform, headscale, tailscale] }   # enrol into the profile's tailnet (own headscale via loopback, or another one) BEFORE caddy -> .int binds converge in one pass (gated by tailscale_self_enrol)
+    # Self-hosted internal DNS, now that the node is enrolled (its tailnet IP is known): write the
+    # COMPLETE .int records file of every Headscale in the inventory (all hosts of its tailnet,
+    # IPs from its node list) — headscale reloads the file by itself (no restart). A joined host's
+    # run writes the controller's file too (delegate_to); runs touch only that file there.
     - { role: headscale_int_dns, vars: { headscale_int_dns_require_ip: true }, tags: [platform, headscale] }
-    - { role: compose_stack, vars: { stack: headscale }, tags: [platform, headscale] }
-    - { role: compose_stack, vars: { stack: headplane }, tags: [platform, headplane] }   # headscale web UI (internal + SSO)
+    - { role: compose_stack, vars: { stack: headplane }, tags: [platform, headplane], when: "vpn_is_controller | default(true) | bool" }   # headscale web UI (internal + SSO)
     - { role: compose_stack, vars: { stack: komodo }, tags: [komodo], when: "'komodo' in (caddy_services | default({}))" }
     - { role: compose_stack, vars: { stack: playwright_mcp }, tags: [playwright_mcp], when: "'playwright_mcp' in (caddy_services | default({}))" }   # optional: browser for AI agents over MCP (n8n)
     - { role: cockpit, tags: [cockpit], when: "'cockpit' in (caddy_services | default({}))" }

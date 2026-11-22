@@ -1,108 +1,120 @@
 ---
 # =============================================================================
-# headscale_int_dns — DYNAMIC self-hosted internal DNS records for Headscale.
+# headscale_int_dns — self-hosted internal DNS (.int names) for the Headscale tailnet(s).
 #
-# Headscale extra_records are EXACT names only (no wildcard: the Tailscale client
-# resolver that answers 100.100.100.100 matches ExtraRecords by exact host name
-# and never wildcard-expands them — verified 2026-09-26). So instead of a static,
-# drift-prone hand-maintained list, we DERIVE one record per INTERNAL service
-# from the SAME source Caddy uses:
-#     hostname = caddy_route_<svc>.hostname_label + '.' + internal_host
-#     for every caddy_services entry whose profile == 'internal'
-# pointed at THIS host's own Headscale IP (the address its .int Caddy routes bind
-# to via tailscale0). Result is published as headscale_dns_extra_records, consumed
-# by stacks/headscale/configs/config.yaml.j2.
+# Headscale serves extra DNS records to its clients (MagicDNS). They are EXACT names only (no
+# wildcard: the Tailscale client resolver behind 100.100.100.100 never wildcard-expands them —
+# verified 2026-09-26), so one record per INTERNAL service is DERIVED from the same source Caddy
+# uses:   hostname = caddy_route_<svc>.hostname_label + '.' + internal_host
+#         for every caddy_services entry whose profile == 'internal'
+# pointed at the tailnet IP of the host that runs it.
 #
-# Runs BEFORE the headscale compose_stack (so the fact is set when config.yaml
-# renders). Gated on this host actually running headscale. Correct in every state:
-#   - not cut over yet (node still on Tailscale cloud, or tailscale down) -> the
-#     node IP is NOT inside headscale_ipv4_prefix -> records stay EMPTY (feature
-#     off until cutover), so a headscale client never gets an unreachable IP.
-#   - after cutover -> node IP is in-prefix -> full list, auto-tracking caddy_services.
+# A tailnet can hold several hosts (setup profiles: a dev_setup host joins the tailnet of its
+# vpn_controller). Headscale reads the records from a FILE (dns.extra_records_path, watched — no
+# restart), and this role writes the COMPLETE file of every Headscale in the inventory: all hosts
+# whose vpn_controller it is, their IPs from that Headscale's own node list. It runs on every host
+# and writes to the controllers with delegate_to — so a joined host's run (or one that just left
+# a tailnet) updates them too; the file is the only thing it touches there.
 #
-# Escape hatch: set headscale_dns_records_auto=false to skip this and hand-manage
-# headscale_dns_extra_records in host_vars instead.
+#   first pass  (before the headscale stack): the controller's file exists (headscale needs it)
+#   second pass (headscale_int_dns_require_ip, after tailscale_enrol): derive + write
+#
+# Escape hatch: headscale_dns_records_auto=false leaves the files alone (hand-managed).
 # =============================================================================
 
-- name: Derive Headscale internal (.int) DNS records
-  when:
-    - "'headscale' in (caddy_services | default({}))"
-    - headscale_dns_records_auto | default(true) | bool
+- name: Internal (.int) DNS records
+  when: headscale_dns_records_auto | default(true) | bool
+  vars:
+    _hs_file_name: "{{ headscale_dns_records_file | default('extra-records.json') }}"
   block:
-    # This host's current tailnet IPv4 = what its tailscale0-bound Caddy routes
-    # listen on. Only meaningful once it is in our OWN headscale range.
-    - name: Get this host's tailnet IPv4 (wait for an in-prefix IP when required)
-      ansible.builtin.command: tailscale ip -4
-      register: _hs_tailscale_ip
-      changed_when: false
-      check_mode: false   # read-only query; --check needs the real state
-      failed_when: false
-      # On the CONVERGENCE pass (headscale_int_dns_require_ip=true, run right AFTER
-      # tailscale_enrol) the node has just joined and `tailscale ip -4` can lag a few
-      # seconds — retry until it reports an IP inside this host's headscale prefix, so the
-      # records are derived in the SAME run. On the FIRST pass (before enrol; require_ip
-      # false) `until` is satisfied immediately -> one shot, no waiting (empty is correct,
-      # feature off until cutover).
-      retries: "{{ headscale_int_dns_ip_retries | default(40) }}"
-      delay: "{{ headscale_int_dns_ip_delay | default(3) }}"
-      until: >-
-        (not (headscale_int_dns_require_ip | default(false) | bool))
-        or (((_hs_tailscale_ip.stdout_lines | default([]) | first | default(''))
-             | ansible.utils.ipaddr(headscale_ipv4_prefix)) | default('', true) | length > 0)
+    # ---- first pass: the own Headscale's file exists before the stack starts -------------------
+    - name: Records file of the own Headscale exists (first pass)
+      when:
+        - not (headscale_int_dns_require_ip | default(false) | bool)
+        - vpn_is_controller | default('headscale' in (caddy_services | default({}))) | bool
+      block:
+        - name: Headscale config folder
+          ansible.builtin.file:
+            path: "{{ headscale_data_dir }}/config"
+            state: directory
+            mode: "0755"
 
-    - name: Decide the Headscale node IP (empty unless in this host's headscale prefix)
-      ansible.builtin.set_fact:
-        # ipaddr(<prefix>) returns the address when it is inside the network, else
-        # false -> `| default('', true)` normalises non-member/empty to "".
-        _hs_node_ip: >-
-          {{ ((_hs_tailscale_ip.stdout_lines | default([]) | first | default(''))
-              | ansible.utils.ipaddr(headscale_ipv4_prefix)) | default('', true) }}
+        - name: Records file present?
+          ansible.builtin.stat:
+            path: "{{ headscale_data_dir }}/config/{{ _hs_file_name }}"
+          register: _hs_rec_stat
 
-    # On the CONVERGENCE pass (require_ip=true) the node has just enrolled and MUST have an
-    # in-prefix IP by now (tailscale_enrol waits for it). If it is still empty, fail LOUDLY
-    # here rather than rendering empty extra_records and letting caddy_post_check fail three
-    # roles later with a confusing INT_DNS_MISMATCH.
-    - name: Assert the node has an in-prefix headscale IP (convergence pass)
-      ansible.builtin.assert:
-        that:
-          - (_hs_node_ip | default('') | length) > 0
-        fail_msg: >-
-          headscale_int_dns_require_ip=true but this host has no IP inside
-          {{ headscale_ipv4_prefix }} (tailscale ip -4 =
-          '{{ _hs_tailscale_ip.stdout | default('') | trim }}'). The .int records would be
-          EMPTY. Ensure tailscale_enrol completed (node registered into its headscale).
-        quiet: true
+        - name: Empty records file (filled in the second pass)
+          ansible.builtin.copy:
+            dest: "{{ headscale_data_dir }}/config/{{ _hs_file_name }}"
+            content: "[]\n"
+            mode: "0644"
+          when: not _hs_rec_stat.stat.exists
+
+    # ---- second pass: derive + write the files of every Headscale ------------------------------
+    - name: Records of every tailnet (second pass)
       when: headscale_int_dns_require_ip | default(false) | bool
+      block:
+        # The Headscales (controllers) and their hosts. Hosts outside the setup profiles (no
+        # vpn_controller) run their own Headscale alone, as before.
+        - name: Tailnets in the inventory
+          ansible.builtin.set_fact:
+            _hs_ctrls: >-
+              {{ ((groups['setups'] | default([])) | map('extract', hostvars, 'vpn_controller') | list
+                  + ([] if vpn_controller is defined else ([inventory_hostname] if 'headscale' in (caddy_services | default({})) else [])))
+                 | unique | list }}
 
-    # Load ALL per-role/per-stack route definitions on the controller (same glob
-    # as roles/caddy/tasks/resolve_routes.yml — headscale runs BEFORE caddy, so we
-    # cannot rely on caddy having resolved them yet). Defines caddy_route_<svc>.
-    - name: Discover per-role and per-stack Caddy route files (controller)
-      ansible.builtin.find:
-        paths:
-          - "{{ role_path }}/.."           # roles/<role>/defaults/caddy_route.yml
-          - "{{ role_path }}/../../stacks"   # stacks/<stack>/caddy_route.yml (repo-relative, NOT inventory_dir: the inventory lives in the private repo)
-        patterns: "caddy_route.yml"
-        recurse: true
-      delegate_to: localhost
-      run_once: true
-      become: false
-      register: _hs_route_files
+        # headscale runs BEFORE caddy, so the route definitions are loaded here (same glob as
+        # roles/caddy/tasks/resolve_routes.yml) — caddy_route_<svc>.hostname_label.
+        - name: Discover per-role and per-stack Caddy route files (controller)
+          ansible.builtin.find:
+            paths:
+              - "{{ role_path }}/.."           # roles/<role>/defaults/caddy_route.yml
+              - "{{ role_path }}/../../stacks"   # stacks/<stack>/caddy_route.yml (repo-relative, NOT inventory_dir)
+            patterns: "caddy_route.yml"
+            recurse: true
+          delegate_to: localhost
+          run_once: true
+          become: false
+          register: _hs_route_files
 
-    - name: Load Caddy route definitions (for hostname_label)
-      ansible.builtin.include_vars: "{{ item.path }}"
-      loop: "{{ _hs_route_files.files }}"
-      loop_control:
-        label: "{{ item.path | regex_replace('.*/(roles|stacks)/', '\\1/') }}"
+        - name: Load Caddy route definitions (for hostname_label)
+          ansible.builtin.include_vars: "{{ item.path }}"
+          loop: "{{ _hs_route_files.files }}"
+          loop_control:
+            label: "{{ item.path | regex_replace('.*/(roles|stacks)/', '\\1/') }}"
 
-    - name: Build headscale_dns_extra_records from the internal services
-      ansible.builtin.set_fact:
-        headscale_dns_extra_records: >-
-          {{ lookup('template', 'extra_records.yml.j2') | from_yaml | default([], true) }}
+        - name: Node list of every Headscale
+          ansible.builtin.command: docker exec headscale headscale nodes list -o json
+          delegate_to: "{{ item | default(inventory_hostname) }}"   # templated even when skipped
+          loop: "{{ _hs_ctrls | default([]) }}"
+          register: _hs_nodes
+          changed_when: false
+          check_mode: false   # read-only query; --check needs the real state
 
-    - name: Show the derived internal DNS records
-      ansible.builtin.debug:
-        msg: >-
-          {{ (headscale_dns_extra_records | length) }} internal .int record(s)
-          -> {{ _hs_node_ip | default('(none: host not on its headscale net yet)') }}
-          : {{ headscale_dns_extra_records | map(attribute='name') | list }}
+        # extra_records.yml.j2: the records of the tailnet of _hs_c (its hosts, their IPs from
+        # _hs_node_list). Sorted, so an unchanged tailnet gives an unchanged file.
+        - name: Records per tailnet
+          ansible.builtin.set_fact:
+            _hs_records: >-
+              {{ _hs_records | default({}) | combine({item.item:
+                   (lookup('template', 'extra_records.yml.j2',
+                           template_vars={'_hs_c': item.item,
+                                          '_hs_node_list': ((item.stdout | trim) or '[]') | from_json or []})
+                    | from_yaml | default([], true) | sort(attribute='name'))}) }}
+          loop: "{{ _hs_nodes.results | default([]) }}"
+          loop_control:
+            label: "{{ item.item }}"
+
+        - name: Write the records file of every Headscale (headscale reloads it by itself)
+          ansible.builtin.copy:
+            dest: "{{ hostvars[item].headscale_data_dir | default('/opt/headscale') }}/config/{{ _hs_file_name }}"
+            content: "{{ _hs_records[item] | to_nice_json }}\n"
+            mode: "0644"
+          delegate_to: "{{ item | default(inventory_hostname) }}"   # templated even when skipped
+          loop: "{{ _hs_ctrls | default([]) }}"
+
+        - name: The .int records
+          ansible.builtin.debug:
+            msg: "{{ item }}: {{ _hs_records[item] | map(attribute='name') | zip(_hs_records[item] | map(attribute='value')) | map('join', ' -> ') | list }}"
+          loop: "{{ _hs_ctrls | default([]) }}"
