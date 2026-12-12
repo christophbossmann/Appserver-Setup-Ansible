@@ -156,12 +156,13 @@ backup_jobs:
   # registration where one is registered. Only what exists on the host is taken. Keys inside:
   # staged root-only and removed again in post. Restore by hand: db.sqlite + noise_private.key
   # to <headscale_data_dir>/data/, tailscaled.state to /var/lib/tailscale/ (tailscaled stopped),
-  # <name>/config/ to <github_runner_dir>/ — before the services start.
+  # <name>/config/ to <github_runner_dir>/ — before the services start. Staged in `infra-state`
+  # (not `infra`) so the local pull lands in infra/infra-state/, not infra/infra/ (basename rule above).
   - name: infra
     pre:
       - |
         set -euo pipefail
-        d="{{ backup_dump_dir }}/infra"; rm -rf "$d"; mkdir -m 700 -p "$d"
+        d="{{ backup_dump_dir }}/infra-state"; rm -rf "$d"; mkdir -m 700 -p "$d"
         hs="{{ headscale_data_dir | default('/opt/headscale') }}/data"
         if docker ps -q --filter name=^headscale$ --filter status=running 2>/dev/null | grep -qxE '[0-9a-f]{12}'; then
           python3 -c 'import sqlite3, sys; s = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True); d = sqlite3.connect(sys.argv[2]); s.backup(d); d.close()' "$hs/db.sqlite" "$d/headscale.sqlite"
@@ -176,6 +177,6 @@ backup_jobs:
         chmod 600 "$d"/* 2>/dev/null || true
         ls -l "$d"
     paths:
-      - "{{ backup_dump_dir }}/infra"
+      - "{{ backup_dump_dir }}/infra-state"
     post:
-      - "rm -rf {{ backup_dump_dir }}/infra"
+      - "rm -rf {{ backup_dump_dir }}/infra-state"

@@ -234,7 +234,7 @@ pair it with a Storage Box snapshot from about the same time.
 | Service data | `/opt/<service>/` on the host |
 | Rendered Caddyfile | `/etc/caddy/Caddyfile` |
 | acme-dns registration backup | `~/.ansible/acmedns/<host>.json` (controller) |
-| VPN state + GitHub runner registration (headscale db + noise key, `tailscaled.state`, `github-runner.tar`) | every Storage Box dump set (`restore_apps=headscale:RESTORE,github_runner:RESTORE` puts them back) and the local pull (`<host>/infra/`) |
+| VPN state + GitHub runner registration (headscale db + noise key, `tailscaled.state`, `github-runner.tar`) | every Storage Box dump set (`restore_apps=headscale:RESTORE,github_runner:RESTORE` puts them back) and the local pull (`<host>/infra/infra-state/`) |
 | Internal UIs | `https://<service>.int.<domain>` (via Tailscale) |
 | Upgrade page (if enabled) | `https://upgrade.int.<domain>/` — log of a run: the "log" link there, or `journalctl -t app-upgrade` on the host |
 | Snapshots (if enabled) | `https://upgrade.int.<domain>/hooks/snapshots` — list, space freed per snapshot, delete / keep / roll back; Grafana: "Snapshots" |
