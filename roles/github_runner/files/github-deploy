@@ -1,0 +1,231 @@
+#!/usr/bin/python3 -I
+"""Deploys what the jobs of a GitHub runner hand over (roles/github_runner).
+
+The runner container can only write into <base>/inbox/<kind>/ and read <base>/outbox/<kind>/.
+A job puts <name>__<unique>.tar.gz there (written as .part, then renamed); a systemd path unit
+starts this script as root, which
+
+  1. moves the file into <base>/spool/<kind>/ (root only: the job cannot change it any more),
+  2. checks it against the allowlist and the rules of its kind and installs it,
+  3. writes <base>/outbox/<kind>/<name>__<unique>.json: {"status": "ok" | "failed" |
+     "rolled_back", "kind", "app", "version", "message"} — the job waits for it.
+
+Paths, commands and the allowlist come from /etc/github-deploy/config.json (Ansible); nothing a
+job sends can point this script elsewhere. Usage: github-deploy <runner-name> [<config>]
+(the second argument only for tests — the systemd unit never passes it).
+"""
+import fcntl
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import xml.etree.ElementTree as ET
+
+CONFIG = "/etc/github-deploy/config.json"
+LOCK = "/run/github-deploy.lock"
+# <name>__<unique>.tar.gz — name: an app id or similar, unique: e.g. <run id>-<attempt>
+NAME_RE = re.compile(r"^([a-z0-9_]{1,64})__([A-Za-z0-9._-]{1,64})\.tar\.gz$")
+# anything else that ends in .tar.gz still gets a result file, if its name is harmless
+SAFE_RE = re.compile(r"^[A-Za-z0-9._-]{1,200}\.tar\.gz$")
+
+
+class Refused(Exception):
+    """The hand-over breaks a rule — nothing was changed."""
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+# ---- kind: nextcloud_app ------------------------------------------------------------------------
+def check_app_archive(cfg, app, path):
+    """Plain files and folders below <app>/ only, <app>/appinfo/info.xml with <id> = app."""
+    limits = cfg["limits"]
+    members, total, info = [], 0, None
+    with tarfile.open(path, "r:gz") as tar:
+        for m in tar:
+            if len(members) >= limits["max_entries"]:
+                raise Refused(f"more than {limits['max_entries']} entries")
+            if m.isfile():
+                total += m.size
+                if total > limits["max_unpacked_bytes"]:
+                    raise Refused(f"more than {limits['max_unpacked_bytes']} bytes unpacked")
+            elif not m.isdir():
+                raise Refused(f"{m.name}: not a plain file or folder (link, device, ...)")
+            if m.name.startswith("/") or "\\" in m.name:
+                raise Refused(f"{m.name}: absolute path or backslash")
+            parts = [p for p in m.name.split("/") if p not in ("", ".")]
+            if not parts or ".." in parts or parts[0] != app:
+                raise Refused(f"{m.name}: outside {app}/")
+            if parts == [app, "appinfo", "info.xml"] and m.isfile():
+                info = tar.extractfile(m).read(1_000_000)
+            members.append(m)
+    if info is None:
+        raise Refused(f"no {app}/appinfo/info.xml")
+    try:
+        root = ET.fromstring(info)
+    except ET.ParseError as e:
+        raise Refused(f"appinfo/info.xml: {e}")
+    app_id = (root.findtext("id") or "").strip()
+    if app_id != app:
+        raise Refused(f"appinfo/info.xml has <id>{app_id}</id>, not {app}")
+    return members, (root.findtext("version") or "").strip()
+
+
+def occ(nc, args):
+    r = subprocess.run(nc["occ"] + args, capture_output=True, text=True, timeout=900)
+    out = (r.stdout + r.stderr).strip()
+    log(f"occ {' '.join(args)} -> {r.returncode}" + (f"\n{out}" if out else ""))
+    return r.returncode, out
+
+
+def activate(nc, app, version):
+    rc, out = occ(nc, ["upgrade", "--no-interaction"])
+    if rc != 0:
+        raise RuntimeError(f"occ upgrade failed ({rc}): {out[-500:]}")
+    rc, out = occ(nc, ["app:enable", app])
+    if rc != 0:
+        raise RuntimeError(f"occ app:enable failed ({rc}): {out[-500:]}")
+    rc, out = occ(nc, ["app:list", "--output=json"])
+    try:
+        enabled = json.loads(out).get("enabled", {}) if rc == 0 else {}
+    except ValueError:
+        enabled = {}
+    if app not in enabled:
+        raise RuntimeError(f"{app} is not listed as enabled after app:enable")
+    if version and str(enabled[app]) != version:
+        raise RuntimeError(f"{app} is enabled in version {enabled[app]}, not {version}")
+
+
+def chown_tree(top, uid, gid):
+    for d, dirs, files in os.walk(top):
+        os.lchown(d, uid, gid)
+        for f in files:
+            os.lchown(os.path.join(d, f), uid, gid)
+
+
+def nextcloud_app(cfg, app, archive):
+    nc = cfg["nextcloud"]
+    apps_dir = nc["apps_dir"]
+    members, version = check_app_archive(cfg, app, archive)
+    live = os.path.join(apps_dir, app)
+    old = os.path.join(apps_dir, f".{app}.old")          # exactly one previous version
+    broken = os.path.join(apps_dir, f".{app}.failed")    # the last version that failed
+    # unpack next to the live version (same filesystem: the swap is two renames)
+    stage = tempfile.mkdtemp(prefix=f".{app}.unpack-", dir=apps_dir)
+    had_old = False
+    try:
+        with tarfile.open(archive, "r:gz") as tar:
+            tar.extractall(stage, members=members, filter="data")
+        new = os.path.join(stage, app)
+        chown_tree(new, nc["uid"], nc["gid"])
+        had_old = os.path.isdir(live)
+        if had_old:
+            shutil.rmtree(old, ignore_errors=True)
+            os.rename(live, old)
+        os.rename(new, live)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    log(f"{app} {version}: files in place" + (" (previous version kept)" if had_old else ""))
+    try:
+        activate(nc, app, version)
+    except Exception as e:
+        log(f"{app} {version}: activation failed: {e}")
+        shutil.rmtree(broken, ignore_errors=True)
+        os.rename(live, broken)
+        if not had_old:
+            occ(nc, ["app:disable", app])
+            raise Refused(f"activation failed, no previous version to go back to: {e}")
+        os.rename(old, live)
+        try:
+            activate(nc, app, "")
+            back = "the previous version is active again"
+        except Exception as e2:
+            back = f"the previous version is back in place but could not be enabled: {e2}"
+        return {"status": "rolled_back", "version": version,
+                "message": f"activation failed: {e} — {back}. Database steps the failed version "
+                           f"already ran are not undone. Its files: {broken}"}
+    return {"status": "ok", "version": version, "message": f"{app} {version} is installed and enabled"}
+
+
+HANDLERS = {"nextcloud_app": nextcloud_app}
+
+
+# ---- hand-over ----------------------------------------------------------------------------------
+def write_result(outbox, stem, result):
+    os.makedirs(outbox, mode=0o755, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".result-", dir=outbox)
+    with os.fdopen(fd, "w") as f:
+        json.dump(result, f, indent=2)
+        f.write("\n")
+    os.chmod(tmp, 0o644)
+    os.rename(tmp, os.path.join(outbox, stem + ".json"))
+
+
+def process(cfg, base, kind, entry):
+    inbox = os.path.join(base, "inbox", kind)
+    spool = os.path.join(base, "spool", kind)
+    outbox = os.path.join(base, "outbox", kind)
+    os.makedirs(spool, mode=0o700, exist_ok=True)
+    held = os.path.join(spool, entry)
+    # first take it away from the runner, then look at it (no race with the job)
+    os.rename(os.path.join(inbox, entry), held)
+    result = {"status": "failed", "kind": kind, "app": None, "version": None, "message": ""}
+    try:
+        st = os.lstat(held)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise Refused("not a plain file (link or something else)")
+        m = NAME_RE.match(entry)
+        if not m:
+            raise Refused("file name is not <name>__<unique>.tar.gz")
+        name = m.group(1)
+        result["app"] = name
+        if name not in cfg["allow"].get(kind, []):
+            raise Refused(f"{name} is not in the allowlist of {kind}")
+        if st.st_size > cfg["limits"]["max_archive_bytes"]:
+            raise Refused(f"archive larger than {cfg['limits']['max_archive_bytes']} bytes")
+        result.update(HANDLERS[kind](cfg, name, held))
+    except Refused as e:
+        result["message"] = str(e)
+    except Exception as e:  # noqa: BLE001 — every failure must reach the job as a result
+        result["message"] = f"error: {e}"
+    finally:
+        try:
+            os.unlink(held)
+        except OSError:
+            pass
+    log(f"[{kind}] {entry}: {result['status']} — {result['message']}")
+    if SAFE_RE.match(entry):
+        write_result(outbox, entry[: -len(".tar.gz")], result)
+
+
+def main():
+    if len(sys.argv) not in (2, 3):
+        sys.exit("usage: github-deploy <runner-name> [<config>]")
+    with open(sys.argv[2] if len(sys.argv) == 3 else CONFIG) as f:
+        cfg = json.load(f)
+    for k in cfg["limits"]:
+        cfg["limits"][k] = int(cfg["limits"][k])
+    cfg["nextcloud"]["uid"] = int(cfg["nextcloud"]["uid"])
+    cfg["nextcloud"]["gid"] = int(cfg["nextcloud"]["gid"])
+    base = cfg["runners"].get(sys.argv[1])
+    if not base:
+        sys.exit(f"unknown runner {sys.argv[1]}")
+    with open(cfg.get("lock", LOCK), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # one deployment at a time, across runners
+        for kind in HANDLERS:
+            inbox = os.path.join(base, "inbox", kind)
+            if not os.path.isdir(inbox):
+                continue
+            for entry in sorted(os.listdir(inbox)):
+                if entry.endswith(".tar.gz"):
+                    process(cfg, base, kind, entry)
+
+
+if __name__ == "__main__":
+    main()

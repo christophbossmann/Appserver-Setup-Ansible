@@ -243,7 +243,7 @@ Dedicated roles:
 
 | Role | What it does |
 |------|--------------|
-| `hardening` | UFW, Fail2Ban, SSH hardening, unattended-upgrades, swap, Docker/UFW compat, clock-sync gate, auto-rollback safety window, Spamhaus DROP and an own blocklist (`hardening_blocked_sources` + the portal's "Blocked IPs" page; refuses anything that could lock you out) |
+| `hardening` | UFW, Fail2Ban, SSH hardening, unattended-upgrades, swap, Docker/UFW compat, clock-sync gate, auto-rollback safety window, Spamhaus DROP and an own blocklist (`hardening_blocked_sources` + the portal's "Blocked IPs" page; refuses anything that could lock you out), optional scheduled reboot (`hardening_scheduled_reboot_oncalendar`, skipped while an upgrade or a backup runs) |
 | `users` | Human users (name from `admin_user`), SSH keys, sudo policy |
 | `docker` | Docker CE + Compose plugin; `docker_users` group membership |
 | `tailscale` | Tailscale VPN with identity backup/restore |
@@ -254,7 +254,7 @@ Dedicated roles:
 | `local_upgrade` | Upgrades started **on the server itself** from a login-protected page — no controller, no third party holding keys; the same page lists the btrfs snapshots and can delete them or roll a volume back ([README](roles/local_upgrade/README.md)) |
 | `postgres_pitr` | WAL archiving + daily base backups (point-in-time recovery) per postgres instance |
 | `storagebox` | Hetzner Storage Box mounted via rclone (large immich originals live there) |
-| `storagebox_backup` | Copies that survive the server: immich thumbnails mirrored nightly, `pg_dump` sets every 4 days, onto the Storage Box |
+| `storagebox_backup` | Copies that survive the server: immich thumbnails and `pg_dump` sets nightly (the first set of every 4-day window kept, back to ~17 days), onto the Storage Box |
 | `box_restore` | Opt-in in a `server-all` run: immich / nextcloud / authentik state from the Storage Box (see *Rebuild from the Storage Box*) |
 | `backup_restic` | Nightly cloud backup (restic over rclone) |
 | `cockpit` | Cockpit web console (apt/systemd) |
@@ -283,7 +283,9 @@ Three layers, each with its own mechanism:
 
 - **Ubuntu security updates** install themselves (`unattended-upgrades`, `hardening` role).
 - **Everything else on the host** — Docker, Tailscale, the custom Caddy build, a reboot —
-  is `playbooks/host-upgrade.yml`.
+  is `playbooks/host-upgrade.yml`. A host may also reboot on a schedule
+  (`hardening_scheduled_reboot_oncalendar`, e.g. weekly at night), so the kernel and libraries
+  unattended-upgrades installed actually become active.
 - **Container images** are pinned in the private config. The `monitoring` role scans the
   running images every night (trivy) and compares them with the registries: the
   "Vulnerabilities" dashboard shows per image which newer version exists and how many
@@ -351,7 +353,7 @@ ansible-playbook playbooks/server-all.yml --limit <host> \
   dump rotation cannot push out the last good sets; the thumbnail mirror stays in use after
   `immich:RESTORE` (it matches the restored database), else it goes aside as well. Remove the
   `*.before-*` folders by hand once everything checks out.
-- The dumps come from the newest set of `roles/storagebox_backup` (every 4 days; a fresh one:
+- The dumps come from the newest set of `roles/storagebox_backup` (nightly; a fresh one:
   `storagebox-backup dumps --force`), or `-e restore_dump_set=<YYYYmmdd-HHMMSS>`.
 - Needs the encrypted box layout (`immich_storage_encrypted`, `nextcloud_data_external` +
   `nextcloud_storage_encrypted`). Each app is restored once per host

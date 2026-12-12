@@ -1,0 +1,21 @@
+# Managed by Ansible (roles/github_runner) — checks and installs what a job of the runner
+# "{{ item.0.name }}" handed over, answers in its outbox. Started by github-deploy-{{ item.0.name }}.path.
+[Unit]
+Description=GitHub runner {{ item.0.name }}: deploy a hand-over
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/github-deploy {{ item.0.name }}
+TimeoutStartSec=30min
+# root (it installs into the Nextcloud and calls occ through docker), but may write only
+# where a deployment lands
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths={{ github_runner_dir }}/{{ item.0.name }} /run
+{% if 'nextcloud_app' in github_deploy_allow %}
+# "-": a host without that folder (no Nextcloud) still starts the unit; the script refuses
+ReadWritePaths=-{{ github_deploy_nextcloud_apps_dir }}
+{% endif %}

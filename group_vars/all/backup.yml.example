@@ -91,6 +91,9 @@ backup_jobs:
       - "{{ backup_dump_dir }}/nextcloud-db"
       - "{{ nextcloud_data_dir }}"
       - "{{ nextcloud_html_dir }}/config"
+      # apps not from the app store (deployed through the GitHub runner): the app
+      # bootstrap cannot download them again after a restore
+      - "{{ nextcloud_html_dir }}/custom_apps"
     post:
       - "docker exec -u www-data nextcloud php occ maintenance:mode --off"
     # LOCAL PULL ONLY (backup-pull.yml): export every user's calendars/contacts as

@@ -1,0 +1,13 @@
+# Managed by Ansible (roles/github_runner) — starts the deploy script as soon as a job of the
+# runner "{{ item.0.name }}" has handed something over (only complete files: *.tar.gz).
+[Unit]
+Description=GitHub runner {{ item.0.name }}: deploy what its jobs hand over
+
+[Path]
+{% for kind in github_deploy_allow %}
+PathExistsGlob={{ github_runner_dir }}/{{ item.0.name }}/inbox/{{ kind }}/*.tar.gz
+{% endfor %}
+Unit=github-deploy-{{ item.0.name }}.service
+
+[Install]
+WantedBy=multi-user.target

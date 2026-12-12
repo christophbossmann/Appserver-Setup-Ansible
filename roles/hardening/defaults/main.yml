@@ -49,6 +49,12 @@ hardening_docker_ufw_compat: true
 # List of { port, proto }, e.g. [{ port: 53, proto: udp }, { port: 53, proto: tcp }].
 hardening_docker_public_ports: []
 
+# Docker bridges (interface names) whose containers may reach ONLY the internet: DOCKER-USER
+# drops their traffic to private ranges, the tailnet (100.64.0.0/10) and link-local, and UFW
+# denies everything they send to the host itself. E.g. the GitHub runner (roles/github_runner,
+# set in group_vars/all/github_runner.yml).
+hardening_docker_bridge_isolate: []
+
 # Exceptions for a Docker network created with inter-container traffic off (icc=false): there
 # Docker drops traffic between its containers; these rules (ACCEPT in DOCKER-USER, before
 # Docker's own chains) let single flows through. List of { bridge, src?, dst?, port?, proto? }
@@ -175,3 +181,13 @@ system_hostname: "{{ inventory_hostname | lower | replace('_', '-') }}"
 # never into the docker networks (tailscaled's own chain would accept it, see the task). Set it
 # false only for a host meant to be a subnet router.
 hardening_tailnet_forward_guard: true
+
+# --- Scheduled reboot ------------------------------------------------------------------
+# A regular fresh start: the kernel and libraries unattended-upgrades installed become active
+# ("restart required" goes away), leaked memory and stale state are gone. systemd calendar
+# spec; the hosts run in UTC, so append the time zone you mean ("Tue *-*-* 02:00:00
+# Europe/Berlin" = the night from Monday to Tuesday). "" = off. The reboot is SKIPPED for that
+# week (not postponed) while an upgrade from the portal or a backup job is running, and a
+# missed one is not caught up after boot. Containers come back by themselves (restart
+# policies); a boot takes 1-3 minutes, below the 5 min of the "down" alarms.
+hardening_scheduled_reboot_oncalendar: ""

@@ -55,6 +55,23 @@
       delegate_to: "{{ inventory_hostname }}"
       when: nc_restore_files | bool
 
+    # custom_apps (apps not from the store): only when the snapshot has it — snapshots from
+    # before it was backed up don't, and --delete against nothing would wipe the live apps.
+    - name: Snapshot contains custom_apps?
+      ansible.builtin.stat:
+        path: "{{ _stage }}{{ nextcloud_html_dir }}/custom_apps"
+      register: _nc_stage_custom_apps
+      when: nc_restore_files | bool
+
+    - name: Restore custom_apps/ over live (live matches backup, like data/)
+      ansible.posix.synchronize:
+        src: "{{ _stage }}{{ nextcloud_html_dir }}/custom_apps/"
+        dest: "{{ nextcloud_html_dir }}/custom_apps/"
+        archive: true
+        delete: true
+      delegate_to: "{{ inventory_hostname }}"
+      when: nc_restore_files | bool and _nc_stage_custom_apps.stat.isdir | default(false)
+
     - name: Re-point config.php dbhost at the CURRENT DB instance
       # A pre-migration backup carries the old dbhost; rewrite it at the file level so
       # Nextcloud connects to wherever the DB lives now (occ can't start on a wrong host).
@@ -104,7 +121,7 @@
 
     - name: Fix ownership of restored files (www-data uid 33)
       ansible.builtin.command:
-        argv: [docker, exec, nextcloud, chown, -R, "33:33", /var/www/data, /var/www/html/config]
+        argv: [docker, exec, nextcloud, chown, -R, "33:33", /var/www/data, /var/www/html/config, /var/www/html/custom_apps]
       when: nc_restore_files | bool
 
     - name: Disable maintenance mode

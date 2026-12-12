@@ -1,0 +1,35 @@
+---
+- name: Require a stack name ({{ stack | default('?') }})
+  ansible.builtin.assert:
+    that: stack | default('') | trim | length > 0
+    fail_msg: "compose_retire requires 'stack' (directory name under stacks/)."
+
+# the stack's folder as compose_stack places it (stack.yml `dir`, else <base>/<stack>)
+- name: Folder of the stack ({{ stack }})
+  ansible.builtin.set_fact:
+    _cr_dir: >-
+      {{ (lookup('ansible.builtin.file', role_path ~ '/../../stacks/' ~ stack ~ '/stack.yml', errors='ignore')
+          | default('', true) | from_yaml | default({}, true)).get('dir', compose_retire_base_dir ~ '/' ~ stack) }}
+
+- name: Compose file present? ({{ stack }})
+  ansible.builtin.stat:
+    path: "{{ _cr_dir }}/docker-compose.yml"
+  register: _cr_compose
+
+- name: Running containers of the stack ({{ stack }})
+  ansible.builtin.command:
+    cmd: docker compose ps -q --status running
+    chdir: "{{ _cr_dir }}"
+  register: _cr_running
+  changed_when: false
+  check_mode: false
+  when: _cr_compose.stat.exists
+
+- name: Stop the stack — no longer planned on this host, data stays ({{ stack }})
+  ansible.builtin.command:
+    cmd: docker compose stop
+    chdir: "{{ _cr_dir }}"
+  when:
+    - _cr_compose.stat.exists
+    - (_cr_running.stdout | default('') | trim | length) > 0
+  changed_when: true

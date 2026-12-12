@@ -1,0 +1,16 @@
+# GitHub runner for deployments started from GitHub — roles/github_runner (README there).
+# Copy to the private repo as group_vars/all/github_runner.yml.
+#
+# The runner itself (github_runners) goes into the host_vars of the ONE host that deploys:
+# a second host with the same labels would get the same jobs.
+#   github_runners:
+#     - { name: my-org, org: my-org, labels: [prod, nextcloud-prod] }
+# First setup: -e github_runner_token=<one-hour registration token from GitHub>.
+
+# What jobs may deploy, per kind — shared by all runners. A further app = one more entry.
+github_deploy_allow:
+  nextcloud_app: [my_app]
+
+# hardening: the runner's network reaches only the internet (not the host, the tailnet or
+# private ranges) — on hosts that run a runner
+hardening_docker_bridge_isolate: "{{ ['br-gh-runner'] if (github_runners | default([])) | length > 0 else [] }}"

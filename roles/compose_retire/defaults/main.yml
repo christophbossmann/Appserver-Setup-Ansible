@@ -1,0 +1,6 @@
+---
+# compose_retire — stop a compose stack the host no longer plans (its gate in the playbook is
+# off, e.g. the service left caddy_services). STOPPED, not removed: containers, volumes and
+# data stay, so planning it again (or a test of another setup) brings it back as it was.
+# A stack that was never deployed on the host is left alone.
+compose_retire_base_dir: "{{ compose_stack_base_dir | default('/opt') }}"

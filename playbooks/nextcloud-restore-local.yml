@@ -73,6 +73,31 @@
           become: false
           when: nc_restore_files | bool
 
+        # custom_apps (apps not from the store): only when the backup has it — older pulls
+        # don't, and --delete against nothing would wipe the live apps.
+        - name: Local backup contains custom_apps?
+          ansible.builtin.stat:
+            path: "{{ _src }}/custom_apps"
+          register: _nc_local_custom_apps
+          delegate_to: localhost
+          become: false
+          when: nc_restore_files | bool
+
+        - name: Push custom_apps/ back over live (live matches backup, like data/)
+          ansible.builtin.command:
+            argv:
+              - rsync
+              - -az
+              - --delete
+              - -e
+              - "{{ _ssh }}"
+              - "--rsync-path=sudo rsync"
+              - "{{ _src }}/custom_apps/"
+              - "{{ _tgt_user }}@{{ _tgt_host }}:{{ nextcloud_html_dir }}/custom_apps/"
+          delegate_to: localhost
+          become: false
+          when: nc_restore_files | bool and _nc_local_custom_apps.stat.isdir | default(false)
+
         - name: Re-point config.php dbhost at the CURRENT DB instance
           # A backup taken before a DB migration carries the old dbhost in config.php;
           # restoring it would send Nextcloud to an instance where its DB no longer
@@ -121,7 +146,7 @@
 
         - name: Fix ownership of restored files (www-data uid 33)
           ansible.builtin.command:
-            argv: [docker, exec, nextcloud, chown, -R, "33:33", /var/www/data, /var/www/html/config]
+            argv: [docker, exec, nextcloud, chown, -R, "33:33", /var/www/data, /var/www/html/config, /var/www/html/custom_apps]
           when: nc_restore_files | bool
       always:
         - name: Remove the staged dump on the host

@@ -1,0 +1,177 @@
+# roles/github_runner — see README.md
+- name: Settings are complete
+  ansible.builtin.assert:
+    that:
+      - item.name is defined and item.name is match('^[a-z0-9][a-z0-9-]{0,40}$')
+      - (item.org is defined) != (item.repo is defined)
+      - item.labels is defined and item.labels | length > 0
+    fail_msg: "github_runners: each entry needs name (a-z0-9-), labels and EITHER org OR repo — {{ item }}"
+  loop: "{{ github_runners }}"
+  loop_control: { label: "{{ item.name | default('?') }}" }
+
+- name: Kinds of deployment are known
+  ansible.builtin.assert:
+    that: (github_deploy_allow.keys() | list) | difference(['nextcloud_app']) | length == 0
+    fail_msg: "github_deploy_allow: unknown kind — the deploy script knows nextcloud_app"
+
+- name: Kind nextcloud_app needs the Nextcloud's app folder
+  ansible.builtin.assert:
+    that: github_deploy_nextcloud_apps_dir is match('^/.+/custom_apps$')
+    fail_msg: "github_deploy_nextcloud_apps_dir is not set (nextcloud_html_dir missing?)"
+  when: "'nextcloud_app' in github_deploy_allow"
+
+# ---- folders ------------------------------------------------------------------------------------
+# config: the runner's registration (uid 1001 = the image's user). inbox: the runner writes,
+# outbox: root writes results the runner reads, spool: root only (taken away from the runner).
+- name: Base folder
+  ansible.builtin.file:
+    path: "{{ github_runner_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Folders per runner
+  ansible.builtin.file:
+    path: "{{ github_runner_dir }}/{{ item.0.name }}/{{ item.1.path }}"
+    state: directory
+    owner: "{{ item.1.owner }}"
+    group: "{{ item.1.owner }}"
+    mode: "{{ item.1.mode }}"
+  loop: "{{ github_runners | product(_ghr_folders) | list }}"
+  loop_control: { label: "{{ item.0.name }}/{{ item.1.path }}" }
+  vars:
+    _ghr_folders: >-
+      {%- set l = [{'path': '', 'owner': 'root', 'mode': '0755'},
+                   {'path': 'config', 'owner': '1001', 'mode': '0700'},
+                   {'path': 'inbox', 'owner': 'root', 'mode': '0755'},
+                   {'path': 'outbox', 'owner': 'root', 'mode': '0755'},
+                   {'path': 'spool', 'owner': 'root', 'mode': '0700'}] -%}
+      {%- for k in github_deploy_allow -%}
+      {%-   set _ = l.append({'path': 'inbox/' ~ k, 'owner': '1001', 'mode': '0700'}) -%}
+      {%-   set _ = l.append({'path': 'outbox/' ~ k, 'owner': 'root', 'mode': '0755'}) -%}
+      {%- endfor -%}
+      {{ l }}
+
+# ---- host side: the deploy script ---------------------------------------------------------------
+- name: Deploy script
+  ansible.builtin.copy:
+    src: github-deploy
+    dest: /usr/local/sbin/github-deploy
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Deploy config folder
+  ansible.builtin.file:
+    path: /etc/github-deploy
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Deploy config (paths, commands, allowlist — nothing a job can change)
+  ansible.builtin.copy:
+    dest: /etc/github-deploy/config.json
+    owner: root
+    group: root
+    mode: "0644"
+    content: "{{ _ghd_config | to_nice_json }}\n"
+  vars:
+    _ghd_config:
+      runners: >-
+        {%- set d = {} -%}{%- for r in github_runners -%}{%- set _ = d.update({r.name: github_runner_dir ~ '/' ~ r.name}) -%}{%- endfor -%}{{ d }}
+      allow: "{{ github_deploy_allow }}"
+      limits:
+        max_archive_bytes: "{{ github_deploy_max_archive_mb * 1048576 }}"
+        max_unpacked_bytes: "{{ github_deploy_max_unpacked_mb * 1048576 }}"
+        max_entries: "{{ github_deploy_max_entries }}"
+      nextcloud:
+        apps_dir: "{{ github_deploy_nextcloud_apps_dir }}"
+        uid: "{{ github_deploy_nextcloud_uid }}"
+        gid: "{{ github_deploy_nextcloud_gid }}"
+        occ: "{{ github_deploy_nextcloud_occ }}"
+
+# ---- registration (first setup only) ------------------------------------------------------------
+- name: Runner registered?
+  ansible.builtin.stat:
+    path: "{{ github_runner_dir }}/{{ item.name }}/config/.runner"
+  loop: "{{ github_runners }}"
+  loop_control: { label: "{{ item.name }}" }
+  register: _ghr_registered
+
+- name: A token is needed for a runner that is not registered yet
+  ansible.builtin.fail:
+    msg: >-
+      Runner {{ item.item.name }} is not registered yet. Create a registration token in GitHub
+      ({{ 'organisation ' ~ item.item.org if item.item.org is defined else 'repository ' ~ item.item.repo }}
+      → Settings → Actions → Runners → New runner; valid one hour) and run again with
+      -e github_runner_token=<token>
+  loop: "{{ _ghr_registered.results }}"
+  loop_control: { label: "{{ item.item.name }}" }
+  when: not item.stat.exists and (github_runner_token | length == 0) and not ansible_check_mode
+
+# config.sh in a one-off container (writable), then its files are copied to the host folder;
+# the long-running container gets them as single mounts.
+- name: Register the runner
+  ansible.builtin.command:
+    argv:
+      - docker
+      - run
+      - --rm
+      - --user
+      - "1001:1001"
+      - -e
+      - GH_RUNNER_TOKEN
+      - -v
+      - "{{ github_runner_dir }}/{{ item.item.name }}/config:/cfg"
+      - --entrypoint
+      - bash
+      - "{{ github_runner_image }}"
+      - -c
+      - >-
+        set -e;
+        ./config.sh --unattended --disableupdate --replace
+        --url 'https://github.com/{{ item.item.org | default(item.item.repo) }}'
+        --token "$GH_RUNNER_TOKEN"
+        --name '{{ item.item.runner_name | default(item.item.name ~ "-" ~ (inventory_hostname | lower | regex_replace("[^a-z0-9]+", "-"))) }}'
+        --labels '{{ item.item.labels | join(",") }}'
+        {{ ("--runnergroup '" ~ item.item.group | default('Default') ~ "'") if item.item.org is defined else '' }}
+        --work _work;
+        cp -a .runner .credentials .credentials_rsaparams .env .path /cfg/
+  environment:
+    GH_RUNNER_TOKEN: "{{ github_runner_token }}"
+  loop: "{{ _ghr_registered.results }}"
+  loop_control: { label: "{{ item.item.name }}" }
+  when: not item.stat.exists and not ansible_check_mode
+  no_log: true   # the token
+  changed_when: true
+
+# ---- the runner containers ----------------------------------------------------------------------
+- name: Runner stack
+  ansible.builtin.include_role:
+    name: compose_stack
+  vars:
+    stack: github-runner
+
+# ---- host side: one path unit per runner starts the deploy script --------------------------------
+- name: Deploy units
+  ansible.builtin.template:
+    src: "github-deploy.{{ item.1 }}.j2"
+    dest: "/etc/systemd/system/github-deploy-{{ item.0.name }}.{{ item.1 }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: "{{ github_runners | product(['service', 'path']) | list }}"
+  loop_control: { label: "github-deploy-{{ item.0.name }}.{{ item.1 }}" }
+  register: _ghd_units
+
+- name: Deploy path units on
+  ansible.builtin.systemd:
+    name: "github-deploy-{{ item.name }}.path"
+    enabled: true
+    state: "{{ 'restarted' if _ghd_units is changed else 'started' }}"
+    daemon_reload: "{{ _ghd_units is changed }}"
+  loop: "{{ github_runners }}"
+  loop_control: { label: "{{ item.name }}" }
+  when: not ansible_check_mode

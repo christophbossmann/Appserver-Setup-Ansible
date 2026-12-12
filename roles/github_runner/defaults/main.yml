@@ -1,0 +1,45 @@
+# roles/github_runner — self-hosted GitHub Actions runner(s) in a container, for deployments
+# started from GitHub. See README.md. Off unless github_runners is set (host_vars of the ONE
+# host that deploys — a second host with the same labels would get the same jobs).
+
+# One entry per runner. org: register for an organisation (all its allowed repositories) or
+# repo: <owner>/<repo> (personal accounts: a runner belongs to exactly one repository).
+#   - { name: bossi-labs, org: bossi-labs, labels: [prod, nextcloud-prod] }
+# Optional per entry: group (runner group, organisations only; default "Default").
+github_runners: []
+
+# What jobs may deploy, per kind — shared by all runners. A further app = one more entry.
+#   nextcloud_app: [tasks_push]
+github_deploy_allow: {}
+
+# Official runner image, pinned; self-update is off (GitHub stops sending jobs to runners
+# more than ~30 days behind the latest release — keep this current).
+github_runner_image: "ghcr.io/actions/actions-runner:2.338.2"
+
+# Host folder: <dir>/<runner>/{config,inbox/<kind>,outbox/<kind>,spool/<kind>}
+github_runner_dir: /opt/github-runner
+
+# Own Docker network; hardening isolates it (group_vars/all/github_runner.yml).
+github_runner_network: gh-runner
+github_runner_bridge: br-gh-runner
+github_runner_subnet: "172.31.250.0/24"     # inside 172.16.0.0/12 (DOCKER-USER lets that out)
+
+# Per runner container
+github_runner_memory: "1g"
+github_runner_cpus: "1.0"
+github_runner_pids: 512
+
+# Limits for a handed-over archive
+github_deploy_max_archive_mb: 50
+github_deploy_max_unpacked_mb: 300
+github_deploy_max_entries: 20000
+
+# Kind nextcloud_app: the Nextcloud as the host sees it
+github_deploy_nextcloud_apps_dir: "{{ nextcloud_html_dir | default('') }}/custom_apps"
+github_deploy_nextcloud_uid: 33
+github_deploy_nextcloud_gid: 33
+github_deploy_nextcloud_occ: [docker, exec, -u, www-data, nextcloud, php, occ]
+
+# Registration (first setup only): the one-hour token from GitHub (organisation or
+# repository → Settings → Actions → Runners → New runner), passed with -e. Never stored.
+github_runner_token: ""

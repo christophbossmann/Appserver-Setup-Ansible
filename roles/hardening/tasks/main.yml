@@ -284,7 +284,7 @@
     owner: root
     group: root
     mode: "0644"
-  when: hardening_fail2ban_caddy_immich_enabled | default(false)
+  when: hardening_fail2ban_caddy_immich_enabled | default(false) | bool
   notify: Restart Fail2Ban
 
 - name: Deploy Caddy/ntfy login fail2ban filter
@@ -427,6 +427,18 @@
     direction: "{{ 'in' if item.interface is defined else omit }}"
     comment: "{{ item.comment }}"
   loop: "{{ hardening_ufw_full_access_ranges | default([], true) }}"
+
+# Isolated container networks (hardening_docker_bridge_isolate) must not reach the host
+# itself either: traffic to the host's own addresses runs through INPUT, not DOCKER-USER.
+# First rule, so no allow (e.g. 172.16.0.0/12 -> caddy metrics) comes before it.
+- name: Deny everything coming in from isolated container networks
+  community.general.ufw:
+    rule: deny
+    interface: "{{ item }}"
+    direction: in
+    insert: 1
+    comment: "isolated container network {{ item }}"
+  loop: "{{ hardening_docker_bridge_isolate | default([]) }}"
 
 # ==========================================================
 # Phase 5: Rollback Safety + Enable + Smoke Test
@@ -706,6 +718,11 @@
       -A DOCKER-USER -m set --match-set blocklist4 src -m conntrack --ctstate NEW -j DROP
       {% endif %}
       -A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+      {% for b in hardening_docker_bridge_isolate | default([]) %}
+      {% for net in ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', '169.254.0.0/16'] %}
+      -A DOCKER-USER -i {{ b }} -d {{ net }} -j DROP
+      {% endfor %}
+      {% endfor %}
       {% for r in hardening_docker_bridge_allow | default([]) %}
       -A DOCKER-USER -i {{ r.bridge }} -o {{ r.bridge }}{{ (' -s ' ~ r.src) if r.src is defined else '' }}{{ (' -d ' ~ r.dst) if r.dst is defined else '' }}{{ (' -p ' ~ (r.proto | default('tcp')) ~ ' --dport ' ~ r.port) if r.port is defined else '' }} -j ACCEPT
       {% endfor %}
@@ -861,3 +878,88 @@
     state: absent
     remove: true
     force: true
+
+# ==========================================================
+# Scheduled reboot (hardening_scheduled_reboot_oncalendar): a systemd timer that runs
+# `systemctl reboot`. The service's ExecCondition skips the week while an upgrade from the
+# portal (app-upgrade@*) or a backup job is still running — oneshot units are "activating"
+# while they run, hence both states.
+# ==========================================================
+- name: Scheduled reboot
+  when: hardening_scheduled_reboot_oncalendar | default('') | length > 0
+  block:
+    - name: Check the reboot calendar spec (and show the next time)
+      ansible.builtin.command:
+        argv: [systemd-analyze, calendar, --iterations=1, "{{ hardening_scheduled_reboot_oncalendar }}"]
+      register: _reboot_cal
+      changed_when: false
+      check_mode: false
+
+    - name: Next scheduled reboot
+      ansible.builtin.debug:
+        msg: "{{ _reboot_cal.stdout_lines | select('search', 'Next elapse|From now') | list }}"
+
+    - name: Install the scheduled-reboot units
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/scheduled-reboot.{{ item.ext }}"
+        mode: "0644"
+        content: "{{ item.content }}"
+      loop:
+        - ext: service
+          content: |
+            # Managed by Ansible (roles/hardening)
+            [Unit]
+            Description=Scheduled reboot (skipped while an upgrade or a backup job runs)
+
+            [Service]
+            Type=oneshot
+            # exit 1 = condition not met: the unit is skipped, not failed
+            ExecCondition=/bin/sh -c "if systemctl list-units --plain --no-legend --state=active,activating 'app-upgrade@*.service' pg-pitr-backup.service backup-restic.service storagebox-backup-thumbs.service storagebox-backup-dumps.service | grep -q .; then echo 'an upgrade or a backup job is running - reboot skipped'; exit 1; fi"
+            ExecStart=/usr/bin/systemctl reboot
+        - ext: timer
+          content: |
+            # Managed by Ansible (roles/hardening)
+            [Unit]
+            Description=Scheduled reboot ({{ hardening_scheduled_reboot_oncalendar }})
+
+            [Timer]
+            OnCalendar={{ hardening_scheduled_reboot_oncalendar }}
+            # a missed reboot (host was down at the time) is NOT caught up right after boot
+            Persistent=false
+            AccuracySec=1min
+
+            [Install]
+            WantedBy=timers.target
+      loop_control: { label: "scheduled-reboot.{{ item.ext }}" }
+      register: _reboot_units
+
+    - name: Enable the scheduled-reboot timer
+      ansible.builtin.systemd:
+        name: scheduled-reboot.timer
+        enabled: true
+        state: started
+        daemon_reload: "{{ _reboot_units.changed }}"
+      when: not ansible_check_mode
+
+- name: Remove the scheduled reboot where it is off
+  when: hardening_scheduled_reboot_oncalendar | default('') | length == 0
+  block:
+    - name: Stop and disable the scheduled-reboot timer
+      ansible.builtin.systemd:
+        name: scheduled-reboot.timer
+        enabled: false
+        state: stopped
+      failed_when: false
+      when: not ansible_check_mode
+
+    - name: Remove the scheduled-reboot units
+      ansible.builtin.file:
+        path: "/etc/systemd/system/scheduled-reboot.{{ item }}"
+        state: absent
+      loop: [timer, service]
+      register: _reboot_units_removed
+
+    - name: Reload systemd after removing them
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: _reboot_units_removed.changed and not ansible_check_mode
