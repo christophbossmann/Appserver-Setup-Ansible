@@ -59,13 +59,23 @@ coder_templates_absent: []                       # templates to remove from code
 coder_services_owner: ""
 coder_services_workspace: services
 coder_services_dir: "{{ coder_dir }}/services"   # pgadmin/data + pgadmin/servers.d (entries of the workspaces)
-coder_services_idle_minutes: 60
+coder_services_idle_minutes: 0    # 0 = always on (others than the owner cannot start it)
 coder_pgadmin_image: "dpage/pgadmin4:{{ pgadmin_version }}"
+
+# Git access from the workspaces — one GitHub App, installed on SELECTED repositories only
+# (roles/coder/README.md "Git access"). [] = none. Uncomment once the app exists:
+coder_external_auth: []
+#  - id: github                                  # also in the callback URL of the app
+#    type: github
+#    display_name: GitHub
+#    client_id: "<client id of the GitHub App>"  # not secret
+#    client_secret: "{{ vault_coder_github_app_client_secret }}"
 coder_workspace_image: "codercom/enterprise-base:ubuntu"
 coder_workspace_network: coder_ws                # agents reach the server here (http://coder:7080)
 # The workspace network isolates workspaces from each other (roles/coder creates it with icc
 # off; replacing an existing one: -e coder_ws_recreate=true). Only workspaces <-> coder and the
-# service workspace (pgAdmin) -> :5432 pass (roles/hardening, rules below). Fixed addresses lie outside
+# service workspace (pgAdmin) -> :5432 pass, and workspaces -> the service workspace's log/metrics
+# intake (coder_observability_port; roles/hardening, rules below). Fixed addresses lie outside
 # coder_workspace_ip_range, from which the workspaces get theirs.
 coder_workspace_subnet: "172.21.0.0/16"
 coder_workspace_ip_range: "172.21.128.0/17"
@@ -76,6 +86,8 @@ hardening_docker_bridge_allow: >-
   {{ [{'bridge': coder_workspace_bridge, 'dst': coder_server_ip},
       {'bridge': coder_workspace_bridge, 'src': coder_server_ip},
       {'bridge': coder_workspace_bridge, 'src': coder_pgadmin_ip, 'port': 5432}]
+     + ([{'bridge': coder_workspace_bridge, 'dst': coder_pgadmin_ip, 'port': coder_observability_port | default(3500)}]
+        if (coder_observability_enabled | default(true) | bool) else [])
      if 'coder' in (caddy_services | default({})) else [] }}
 # Playwright MCP for Claude in docker-compose-dev workspaces (browser tests + screenshots,
 # headless Chromium, no GPU): pulled on first use into the workspace's Docker.

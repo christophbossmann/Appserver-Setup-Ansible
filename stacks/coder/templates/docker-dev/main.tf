@@ -57,6 +57,17 @@ variable "pgadmin_dir" { default = "" }
 variable "pgadmin_ip" { default = "" }
 variable "services_owner" { default = "" }
 variable "pgadmin_image" { default = "" }
+# central logs + metrics: the template docker-compose-dev runs the collector (Docker inside); here unused
+variable "observability" { default = "" }
+variable "observability_dir" { default = "" }
+variable "observability_port" { default = "" }
+variable "observability_retention" { default = "" }
+variable "grafana_dir" { default = "" }
+variable "loki_image" { default = "" }
+variable "alloy_image" { default = "" }
+variable "gateway_image" { default = "" }
+variable "prometheus_image" { default = "" }
+variable "grafana_image" { default = "" }
 
 # Agents reach the server over the shared Docker network, not over the (tailnet-only)
 # access URL.
@@ -379,7 +390,8 @@ resource "coder_app" "claude" {
   display_name = "Claude"
   icon         = "/icon/claude.svg"
   # attach to the session (Remote Control: the same conversation in the Claude app)
-  command = "tmux new-session -A -s claude -c ${local.workdir} \"$HOME/.local/bin/claude --continue --rc '${local.ws}' || $HOME/.local/bin/claude --rc '${local.ws}'; exec bash\""
+  # wait for the startup script (installs Claude Code, clones the project) on the first start
+  command = "for i in $(seq 150); do [ -x \"$HOME/.local/bin/claude\" ] && [ -d ${local.workdir} ] && break; [ $i = 1 ] && echo 'Waiting for the workspace start (installing Claude Code, cloning the project) ...'; sleep 2; done; tmux new-session -A -s claude -c ${local.workdir} \"$HOME/.local/bin/claude --continue --rc '${local.ws}' || $HOME/.local/bin/claude --rc '${local.ws}'; exec bash\""
   order   = 2
 }
 

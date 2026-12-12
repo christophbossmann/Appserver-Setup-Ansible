@@ -7,7 +7,11 @@
 #   - access = Coder: the apps are shared "authenticated" (every Coder user)
 #   - one instance only: containers only for services_owner (the agent has a fixed address);
 #     a workspace of anyone else stays empty
-#   - stops when idle (roles/coder sets the template's default TTL)
+#   - runs all the time (roles/coder: coder_services_idle_minutes 0 — only its owner could start
+#     a stopped one)
+#   - central logs + metrics of the workspace apps (observability): Loki + Prometheus + Grafana
+#     ("Logs & metrics" button) + an intake filter on the workspace address that only lets the
+#     collectors in the docker-compose-dev workspaces DELIVER data (see the end of this file)
 #
 # pgAdmin: desktop mode (no login of its own), saving passwords off — whoever connects to a
 # workspace database needs its password (parameter of that workspace). The workspace sits on
@@ -47,7 +51,30 @@ variable "pgadmin_ip" {
   description = "Fixed address of the service workspace (agent container; its apps share its network namespace) on the workspace network — the firewall allows it -> :5432"
 }
 variable "pgadmin_image" {}
+# Central logs + metrics of the workspace apps (roles/coder: coder_observability_*)
+variable "observability" {
+  description = "\"true\": Loki + Prometheus + Grafana + the intake filter run here"
+  default     = "false"
+}
+variable "observability_dir" {
+  description = "Host folder (cache volume, no snapshots): loki/ + prometheus/"
+  default     = ""
+}
+variable "observability_port" {
+  description = "Port of the intake filter on the workspace address (the firewall lets the workspaces reach it)"
+  default     = "3500"
+}
+variable "observability_retention" { default = "7d" }
+variable "grafana_dir" {
+  description = "Host folder of Grafana's own data"
+  default     = ""
+}
+variable "loki_image" { default = "" }
+variable "gateway_image" { default = "" }
+variable "prometheus_image" { default = "" }
+variable "grafana_image" { default = "" }
 # Unused here; roles/coder passes the same variables to every template.
+variable "alloy_image" { default = "" }
 variable "homes_dir" { default = "" }
 variable "wsdb_dir" { default = "" }
 variable "docker_dir" { default = "" }
@@ -74,6 +101,97 @@ locals {
   allowed = local.owner == lower(var.services_owner)
   run     = local.allowed ? data.coder_workspace.me.start_count : 0
   pgadmin_port = 5050
+
+  # ---- central logs + metrics (Loki, Prometheus, Grafana, intake filter) ----
+  # all on the agent's localhost (sidecars) — only the filter listens on the workspace address
+  obs          = var.observability == "true" ? local.run : 0
+  loki_port    = 3100
+  prom_port    = 9090
+  grafana_port = 3000
+  # Grafana's own URL (Coder subdomain app): its CSRF check compares the browser's origin with it
+  grafana_url = var.apps_domain == "" ? "" : "https://grafana--main--${local.ws}--${local.owner}.${var.apps_domain}/"
+
+  # the filter: the workspaces may only DELIVER (Loki push, Prometheus remote write) — reading
+  # the data (queries, the APIs) is only possible from here, i.e. through Grafana
+  gateway_conf = <<-EOT
+    server {
+      listen ${var.observability_port};
+      client_max_body_size 16m;
+      location = /loki/api/v1/push {
+        limit_except POST { deny all; }
+        proxy_pass http://127.0.0.1:${local.loki_port};
+      }
+      location = /api/v1/write {
+        limit_except POST { deny all; }
+        proxy_pass http://127.0.0.1:${local.prom_port};
+      }
+      location / { return 403; }
+    }
+  EOT
+
+  loki_conf = <<-EOT
+    auth_enabled: false
+    server:
+      http_listen_address: 127.0.0.1
+      http_listen_port: ${local.loki_port}
+      grpc_listen_address: 127.0.0.1
+      grpc_listen_port: 9095
+      log_level: warn
+    common:
+      instance_addr: 127.0.0.1
+      path_prefix: /loki
+      replication_factor: 1
+      ring:
+        kvstore:
+          store: inmemory
+      storage:
+        filesystem:
+          chunks_directory: /loki/chunks
+          rules_directory: /loki/rules
+    schema_config:
+      configs:
+        - from: "2026-01-01"
+          store: tsdb
+          object_store: filesystem
+          schema: v13
+          index:
+            prefix: index_
+            period: 24h
+    limits_config:
+      retention_period: ${var.observability_retention}
+      reject_old_samples: true
+      reject_old_samples_max_age: ${var.observability_retention}
+      allow_structured_metadata: true
+      volume_enabled: true
+    compactor:
+      working_directory: /loki/compactor
+      retention_enabled: true
+      delete_request_store: filesystem
+    analytics:
+      reporting_enabled: false
+  EOT
+
+  # remote write only (no scrape jobs of its own): the collectors in the workspaces send
+  prom_conf = <<-EOT
+    global:
+      evaluation_interval: 1m
+  EOT
+
+  grafana_datasources = <<-EOT
+    apiVersion: 1
+    datasources:
+      - name: Loki
+        uid: loki
+        type: loki
+        access: proxy
+        url: http://127.0.0.1:${local.loki_port}
+        isDefault: true
+      - name: Prometheus
+        uid: prometheus
+        type: prometheus
+        access: proxy
+        url: http://127.0.0.1:${local.prom_port}
+  EOT
 
   # pgAdmin loader: whenever /servers.d changes, all entries replace pgAdmin's server list
   # (runs as root beside pgAdmin; pgAdmin's database belongs to uid 1000 -> su-exec)
@@ -255,3 +373,149 @@ resource "docker_container" "pgadmin" {
   depends_on = [terraform_data.prepare]
 }
 
+
+# ---- central logs + metrics ------------------------------------------------------------------
+# Loki (logs) + Prometheus (metrics) store what the collectors in the workspaces deliver through
+# the filter; Grafana shows both — for every Coder user (shared app, no login of its own:
+# anonymous editor, Coder decides who gets here). All share the agent's network namespace;
+# Loki, Prometheus and Grafana listen on its localhost only, the filter on the workspace
+# address (port observability_port, opened in the firewall for the workspaces).
+resource "coder_app" "grafana" {
+  count        = var.observability == "true" ? 1 : 0
+  agent_id     = coder_agent.main.id
+  slug         = "grafana"
+  display_name = "Logs & metrics"
+  icon         = "/icon/grafana.svg"
+  url          = "http://localhost:${local.grafana_port}"
+  subdomain    = true
+  share        = "authenticated"
+  order        = 3
+  healthcheck {
+    url       = "http://localhost:${local.grafana_port}/api/health"
+    interval  = 10
+    threshold = 30
+  }
+}
+
+resource "docker_container" "loki" {
+  count        = local.obs
+  image        = var.loki_image
+  restart      = "unless-stopped"
+  name         = "coder-${local.owner}-${local.ws}-loki"
+  network_mode = "container:${docker_container.agent[0].id}"
+  user         = "1000:1000"
+  command      = ["-config.file=/etc/loki/coder.yaml"]
+  memory       = 512
+  upload {
+    file    = "/etc/loki/coder.yaml"
+    content = local.loki_conf
+  }
+  volumes {
+    container_path = "/loki"
+    host_path      = "${var.observability_dir}/loki"
+  }
+  labels {
+    label = "coder.owner"
+    value = local.owner
+  }
+  labels {
+    label = "coder.workspace_id"
+    value = data.coder_workspace.me.id
+  }
+}
+
+resource "docker_container" "prometheus" {
+  count        = local.obs
+  image        = var.prometheus_image
+  restart      = "unless-stopped"
+  name         = "coder-${local.owner}-${local.ws}-prometheus"
+  network_mode = "container:${docker_container.agent[0].id}"
+  user         = "1000:1000"
+  command = [
+    "--config.file=/etc/prometheus/coder.yml",
+    "--storage.tsdb.path=/prometheus",
+    "--storage.tsdb.retention.time=${var.observability_retention}",
+    "--web.listen-address=127.0.0.1:${local.prom_port}",
+    "--web.enable-remote-write-receiver",
+  ]
+  memory = 512
+  upload {
+    file    = "/etc/prometheus/coder.yml"
+    content = local.prom_conf
+  }
+  volumes {
+    container_path = "/prometheus"
+    host_path      = "${var.observability_dir}/prometheus"
+  }
+  labels {
+    label = "coder.owner"
+    value = local.owner
+  }
+  labels {
+    label = "coder.workspace_id"
+    value = data.coder_workspace.me.id
+  }
+}
+
+resource "docker_container" "grafana" {
+  count        = local.obs
+  image        = var.grafana_image
+  restart      = "unless-stopped"
+  name         = "coder-${local.owner}-${local.ws}-grafana"
+  network_mode = "container:${docker_container.agent[0].id}"
+  user         = "1000:1000"
+  memory       = 512
+  env = concat([
+    "GF_SERVER_HTTP_ADDR=127.0.0.1",
+    "GF_SERVER_HTTP_PORT=${local.grafana_port}",
+    # Coder decides who gets here: no login of its own, every visitor may explore + build dashboards
+    "GF_AUTH_ANONYMOUS_ENABLED=true",
+    "GF_AUTH_ANONYMOUS_ORG_ROLE=Editor",
+    "GF_AUTH_DISABLE_LOGIN_FORM=true",
+    "GF_AUTH_BASIC_ENABLED=false",
+    "GF_USERS_ALLOW_SIGN_UP=false",
+    "GF_ANALYTICS_REPORTING_ENABLED=false",
+    "GF_ANALYTICS_CHECK_FOR_UPDATES=false",
+    "GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES=false",
+    "GF_NEWS_NEWS_FEED_ENABLED=false",
+    ], local.grafana_url == "" ? [] : ["GF_SERVER_ROOT_URL=${local.grafana_url}"])
+  upload {
+    file    = "/etc/grafana/provisioning/datasources/coder.yaml"
+    content = local.grafana_datasources
+  }
+  volumes {
+    container_path = "/var/lib/grafana"
+    host_path      = var.grafana_dir
+  }
+  labels {
+    label = "coder.owner"
+    value = local.owner
+  }
+  labels {
+    label = "coder.workspace_id"
+    value = data.coder_workspace.me.id
+  }
+}
+
+# the intake filter (see gateway_conf)
+resource "docker_container" "gateway" {
+  count        = local.obs
+  image        = var.gateway_image
+  restart      = "unless-stopped"
+  name         = "coder-${local.owner}-${local.ws}-intake"
+  network_mode = "container:${docker_container.agent[0].id}"
+  memory       = 64
+  upload {
+    file    = "/etc/nginx/conf.d/default.conf"
+    content = local.gateway_conf
+  }
+  labels {
+    label = "coder.owner"
+    value = local.owner
+  }
+  labels {
+    label = "coder.workspace_id"
+    value = data.coder_workspace.me.id
+  }
+  depends_on = [docker_container.loki, docker_container.prometheus]
+}

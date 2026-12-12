@@ -8,7 +8,10 @@
 #     host folder on its own subvolume WITHOUT snapshots, kept across stop/start; renamed aside
 #     on workspace delete
 #   - home (/home/coder) = a host folder on @dev (snapshots), as in docker-dev
-#   - no database sidecar: the database comes from the project's compose file
+#   - no database sidecar: the database comes from the project's compose file (parameter
+#     Database: postgres = $PGUSER/$PGPASSWORD + pgAdmin entry, or none)
+#   - starter project (parameters): backend FastAPI/Node, frontend JS/React+Vite, written once
+#     into an empty project folder (files in starter/); free environment variables (parameter)
 #   - code-server, Claude Code in tmux with Remote Control, "App shares" — as in docker-dev
 # Pushed by roles/coder; the variables below come from group_vars (coder.yml).
 terraform {
@@ -67,6 +70,19 @@ variable "pgadmin_image" {
   description = "Unused here (template service-workspace); roles/coder passes the same variables to every template"
   default     = ""
 }
+# Central logs + metrics (service workspace; roles/coder: coder_observability_*): the collector
+# here sends to the intake filter at pgadmin_ip:observability_port.
+variable "observability" { default = "false" }
+variable "observability_port" { default = "3500" }
+variable "alloy_image" { default = "" }
+# Unused here (template service-workspace); roles/coder passes the same variables to every template.
+variable "observability_dir" { default = "" }
+variable "observability_retention" { default = "" }
+variable "grafana_dir" { default = "" }
+variable "loki_image" { default = "" }
+variable "gateway_image" { default = "" }
+variable "prometheus_image" { default = "" }
+variable "grafana_image" { default = "" }
 
 provider "coder" {
   url = var.agent_url
@@ -104,6 +120,57 @@ data "coder_parameter" "git_ref" {
   }
 }
 
+# Starter project: written ONCE into an empty project folder (an empty repository or none) —
+# compose.yaml, backend/, frontend/, .coder/autostart.sh, README.md. Never overwrites a file;
+# a folder with files in it is left alone, so changing these later does nothing.
+data "coder_parameter" "starter_backend" {
+  name         = "starter_backend"
+  display_name = "Starter: backend"
+  description  = "Hello-world backend with GET /api/hello and /api/db, written once into an EMPTY project folder (never over existing files)."
+  type         = "string"
+  default      = "none"
+  mutable      = true
+  order        = 3
+  option {
+    name  = "None"
+    value = "none"
+  }
+  option {
+    name  = "Python (FastAPI)"
+    value = "fastapi"
+  }
+  option {
+    name  = "Node (plain http)"
+    value = "node"
+  }
+  option {
+    name  = "Java (Spring Boot, Maven)"
+    value = "spring"
+  }
+}
+
+data "coder_parameter" "starter_frontend" {
+  name         = "starter_frontend"
+  display_name = "Starter: frontend"
+  description  = "Hello-world page calling the backend, served by nginx on port 3000 — written once into an EMPTY project folder."
+  type         = "string"
+  default      = "none"
+  mutable      = true
+  order        = 4
+  option {
+    name  = "None"
+    value = "none"
+  }
+  option {
+    name  = "JavaScript (plain)"
+    value = "js"
+  }
+  option {
+    name  = "React + Vite"
+    value = "react"
+  }
+}
+
 data "coder_parameter" "data_mode" {
   name         = "data_mode"
   display_name = "Data"
@@ -111,7 +178,7 @@ data "coder_parameter" "data_mode" {
   type         = "string"
   default      = "persistent"
   mutable      = true
-  order        = 3
+  order        = 5
   option {
     name  = "Persistent"
     value = "persistent"
@@ -125,11 +192,11 @@ data "coder_parameter" "data_mode" {
 data "coder_parameter" "app_port" {
   name         = "app_port"
   display_name = "App port"
-  description  = "Port of the dev server (or the compose service published on the workspace) -> the \"App\" button (owner only)."
+  description  = "Port of the dev server (or the compose service published on the workspace) -> the \"App\" button (owner only). More ports: App shares, e.g. 3001=private."
   type         = "number"
   default      = "3000"
   mutable      = true
-  order        = 4
+  order        = 6
 }
 
 data "coder_parameter" "app_shares" {
@@ -148,7 +215,7 @@ data "coder_parameter" "app_shares" {
   type         = "string"
   default      = ""
   mutable      = true
-  order        = 5
+  order        = 7
   validation {
     regex = "^(\\s*[0-9]{2,5}\\s*=\\s*(public|public-sso|private-sso|private)\\s*)?(,\\s*[0-9]{2,5}\\s*=\\s*(public|public-sso|private-sso|private)\\s*)*$"
     error = "Use port=level pairs, e.g. 3000=public, 8080=public-sso (levels: public, public-sso, private-sso, private)."
@@ -162,7 +229,7 @@ data "coder_parameter" "memory_gb" {
   type         = "number"
   default      = "6"
   mutable      = true
-  order        = 6
+  order        = 8
   validation {
     min = 2
     max = 24
@@ -176,15 +243,34 @@ data "coder_parameter" "memory_gb" {
 # only when it creates its data folder — so every workspace start syncs them into the running
 # database (pg-sync-user below): a changed password is set, a new user is created as superuser.
 # Changeable (mutable): an immutable required parameter could never be added to an existing
-# workspace.
+# workspace. "None" hides user + password and leaves out $PG*, the pgAdmin entry and the sync.
+data "coder_parameter" "database" {
+  name         = "database"
+  display_name = "Database"
+  description  = "PostgreSQL from the project's compose file, with the user and password below ($PGUSER / $PGPASSWORD, listed in the central pgAdmin) — or none."
+  type         = "string"
+  default      = "postgres"
+  mutable      = true
+  order        = 9
+  option {
+    name  = "PostgreSQL"
+    value = "postgres"
+  }
+  option {
+    name  = "None"
+    value = "none"
+  }
+}
+
 data "coder_parameter" "db_user" {
+  count        = data.coder_parameter.database.value == "postgres" ? 1 : 0
   name         = "db_user"
   display_name = "Database user"
   description  = "$PGUSER — the postgres superuser of the compose file. A change creates the new user in the database on the next start (the old one stays)."
   type         = "string"
   default      = "admin"
   mutable      = true
-  order        = 7
+  order        = 10
   validation {
     regex = "^[a-z_][a-z0-9_]{0,62}$"
     error = "Lowercase letters, digits and _ (not starting with a digit)."
@@ -192,18 +278,49 @@ data "coder_parameter" "db_user" {
 }
 
 data "coder_parameter" "db_password" {
+  count        = data.coder_parameter.database.value == "postgres" ? 1 : 0
   name         = "db_password"
   display_name = "Database password"
   description  = "$PGPASSWORD — own password of this workspace's database; needed to open it in pgAdmin. A change is set in the database on the next start."
   type         = "string"
   mutable      = true
-  order        = 8
+  order        = 11
   # no default = required in the form; the empty alternative only lets the template import
   # (a dry run with empty values) pass
   validation {
     regex = "^$|^[A-Za-z0-9._~!@#%^*+=-]{8,64}$"
     error = "8-64 characters: letters, digits and . _ ~ ! @ # % ^ * + = - (no quotes, spaces or $)."
   }
+}
+
+# Free environment variables: one KEY=value per line, # starts a comment. They are set in every
+# shell, the startup script and so for `docker compose` (${KEY} in compose.yaml). Visible to the
+# owner and Coder admins like every parameter — dev settings, not real secrets.
+data "coder_parameter" "env_vars" {
+  name         = "env_vars"
+  display_name = "Environment variables"
+  description  = "One KEY=value per line (# = comment), taken literally (no quotes needed). Set in every terminal and for docker compose ($${KEY} in compose.yaml). The template's own variables (PG*, DATA_DIR, GIT_*, ...) win. Visible to Coder admins — no real secrets. A change restarts the workspace."
+  type         = "string"
+  form_type    = "textarea"
+  default      = ""
+  mutable      = true
+  order        = 12
+  validation {
+    regex = "^(?:[ \\t]*(?:#[^\\n]*|[A-Za-z_][A-Za-z0-9_]*=[^\\n]*)?[ \\t\\r]*(?:\\n|$))*$"
+    error = "One KEY=value per line (KEY: letters, digits, _; not starting with a digit), or a # comment."
+  }
+}
+
+# Collector for the central logs + metrics: only offered where the service workspace runs them.
+data "coder_parameter" "observability" {
+  count        = var.observability == "true" ? 1 : 0
+  name         = "observability"
+  display_name = "Central logs & metrics"
+  description  = "Sends the logs (label logs.central=true) and metrics (label metrics.central=<port>) of labelled compose services to \"Logs & metrics\" (Grafana in the service workspace). Unlabelled containers are never collected."
+  type         = "bool"
+  default      = "true"
+  mutable      = true
+  order        = 13
 }
 
 locals {
@@ -233,6 +350,183 @@ locals {
     private-sso = { prefix = "prisso", share = "authenticated", label = "Private SSO", icon = "/emojis/1f465.png" }
     private     = { prefix = "pri", share = "owner", label = "Private", icon = "/emojis/1f464.png" }
   }
+  # Database (parameter): user + password only exist with postgres
+  db          = data.coder_parameter.database.value == "postgres"
+  db_user     = try(data.coder_parameter.db_user[0].value, "")
+  db_password = try(data.coder_parameter.db_password[0].value, "")
+  db_env = local.db ? {
+    # the project's postgres (parameters): the compose file creates its user with these, published
+    # on port 5432 of the workspace. No $PGDATABASE: psql then opens the database named like the
+    # user — the one postgres creates when POSTGRES_DB is not set; `psql -d <db>` for the others.
+    PGHOST     = "localhost"
+    PGPORT     = "5432"
+    PGUSER     = local.db_user
+    PGPASSWORD = local.db_password
+  } : {}
+  # its paragraph in ~/.claude/coder-workspace.md (a local: template directives inside the
+  # startup script's <<-EOT would stop Terraform from removing the indentation)
+  md_database = local.db ? trimspace(<<-EOT
+    - Database: ONE postgres from the compose file, with the workspace's user `$PGUSER` and
+      password `$PGPASSWORD` (parameters — the owner may change them; every workspace start
+      syncs them into the running database, by hand: `pg-sync-user`), published on port 5432:
+      `environment: { POSTGRES_USER: $${PGUSER}, POSTGRES_PASSWORD: $${PGPASSWORD}, POSTGRES_DB: <name> }`,
+      `ports: ["5432:5432"]` (no 127.0.0.1 — the central pgAdmin connects to it over the server's
+      workspace network and shows every database in it; other workspaces cannot reach it).
+      The database name(s) are the project's choice: POSTGRES_DB creates the first one, more go
+      into init scripts (`./db/init:/docker-entrypoint-initdb.d:ro`, `CREATE DATABASE ...;` —
+      they run only while the data folder is empty) or migrations. Several databases = one
+      postgres with several databases, not several postgres containers (only port 5432 is
+      listed in pgAdmin). Never hard-code other credentials; the app gets them from the same
+      variables. `psql` connects without arguments (`-d <db>` for another database).
+      Never share port 5432 as an app (App shares).
+    - Schema changes: Liquibase is the standard tool here. Changesets as formatted SQL in
+      `db/changelog/NNN-<what>.sql` (master `db/changelog.yaml`, includeAll in name order); a
+      compose service `migrate` (image built from `db/Dockerfile`, Liquibase 5 + the
+      PostgreSQL driver via lpm) runs `update` before the backend starts
+      (`depends_on: migrate: condition: service_completed_successfully`). A schema change is
+      always a NEW changeset — never edit one that has run (checksum error), never change the
+      schema by hand (psql, pgAdmin), the app never creates tables itself (no ORM auto-DDL).
+      Status: `docker compose run --rm migrate status --verbose`. A project without `db/` yet:
+      set it up this way (the starter project shows the pattern).
+    EOT
+    ) : trimspace(<<-EOT
+    - Database: none (parameter "Database" — the owner can switch it to PostgreSQL; then
+      `$PGUSER` / `$PGPASSWORD` exist and the central pgAdmin lists port 5432). Do not add a
+      database to the project without asking the owner.
+    EOT
+  )
+  # Free environment variables (parameter): KEY=value lines, # comments; the last one of a key wins
+  env_lines = [for l in split("\n", replace(data.coder_parameter.env_vars.value, "\r", "")) : trimspace(l)]
+  env_pairs = { for l in local.env_lines : trimspace(split("=", l)[0]) => join("=", slice(split("=", l), 1, length(split("=", l))))... if l != "" && !startswith(l, "#") && strcontains(l, "=") }
+  user_env  = { for k, v in local.env_pairs : k => v[length(v) - 1] }
+  # Starter project (parameters): files by path, written on a start into an EMPTY project folder
+  starter_backend  = data.coder_parameter.starter_backend.value
+  starter_frontend = data.coder_parameter.starter_frontend.value
+  starter_on       = local.starter_backend != "none" || local.starter_frontend != "none"
+  starter_vars = {
+    db            = local.db
+    backend       = local.starter_backend != "none"
+    frontend      = local.starter_frontend != "none"
+    backend_name  = { none = "", fastapi = "Python (FastAPI)", node = "Node (plain http)", spring = "Java (Spring Boot, Maven)" }[local.starter_backend]
+    frontend_name = { none = "", js = "JavaScript (plain)", react = "React + Vite" }[local.starter_frontend]
+  }
+  # static files: one folder per choice (+ the database variant of Spring, + Liquibase with a database)
+  starter_dirs = compact([
+    local.starter_backend == "none" ? "" : "backend-${local.starter_backend}",
+    local.starter_backend == "spring" ? (local.db ? "backend-spring-db" : "backend-spring-nodb") : "",
+    local.starter_frontend == "none" ? "" : "frontend-${local.starter_frontend}",
+    local.db ? "database-postgres" : "",
+  ])
+  starter_static = merge({}, [for d in local.starter_dirs :
+    { for f in fileset("${path.module}/starter/${d}", "**") : f => file("${path.module}/starter/${d}/${f}") }
+  ]...)
+  starter_files = !local.starter_on ? {} : merge(local.starter_static, {
+    "compose.yaml"        = templatefile("${path.module}/starter/compose.yaml.tftpl", local.starter_vars)
+    "README.md"           = templatefile("${path.module}/starter/README.md.tftpl", local.starter_vars)
+    ".gitignore"          = ".env\n.data/\nnode_modules/\ndist/\n__pycache__/\ntarget/\n"
+    ".env.example"        = local.db ? "# Settings for docker compose on another host: copy to .env (gitignored).\n# In the workspace these come from its parameters.\nPGUSER=app\nPGPASSWORD=change-me\n" : "# Settings for docker compose: copy to .env (gitignored).\n"
+    ".coder/autostart.sh" = "#!/bin/bash\n# Runs on every workspace start (Coder template docker-compose-dev), from the project folder.\nset -e\n[ -f .env ] || [ ! -f .env.example ] || cp .env.example .env\ndocker compose up -d --build\n"
+    }, local.starter_backend == "none" ? {} : {
+    "backend/.dockerignore" = "node_modules/\n__pycache__/\n.venv/\ntarget/\n"
+    }, local.starter_backend != "spring" ? {} : {
+    "backend/pom.xml" = templatefile("${path.module}/starter/pom.xml.tftpl", local.starter_vars)
+    }, local.starter_frontend == "none" ? {} : {
+    "frontend/.dockerignore" = "node_modules/\ndist/\n"
+    "frontend/nginx.conf"    = templatefile("${path.module}/starter/nginx.conf.tftpl", local.starter_vars)
+  })
+  # one line per file for the startup script: written only where nothing is (never overwrites)
+  starter_writes = join("\n", [for p, c in local.starter_files : "write_new '${p}' '${base64encode(c)}'"])
+  # Collector (Grafana Alloy) in this workspace's Docker: containers labelled logs.central=true
+  # (logs) / metrics.central=<port> (+ optional metrics.path, default /metrics) go to the service
+  # workspace's intake filter, with owner, workspace, project, service, container as labels.
+  collect     = var.observability == "true" && try(data.coder_parameter.observability[0].value, "false") == "true"
+  intake      = "http://${var.pgadmin_ip}:${var.observability_port}"
+  alloy_conf  = <<-EOT
+    discovery.docker "containers" {
+      host = "unix:///var/run/docker.sock"
+    }
+
+    // labels every target gets: compose project + service, container name
+    discovery.relabel "logs" {
+      targets = discovery.docker.containers.targets
+      rule {
+        source_labels = ["__meta_docker_container_label_logs_central"]
+        regex         = "true"
+        action        = "keep"
+      }
+      rule {
+        source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+        target_label  = "project"
+      }
+      rule {
+        source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+        target_label  = "service"
+      }
+      rule {
+        source_labels = ["__meta_docker_container_name"]
+        regex         = "/(.*)"
+        target_label  = "container"
+      }
+    }
+
+    loki.source.docker "containers" {
+      host       = "unix:///var/run/docker.sock"
+      targets    = discovery.relabel.logs.output
+      forward_to = [loki.write.central.receiver]
+    }
+
+    loki.write "central" {
+      endpoint {
+        url = "${local.intake}/loki/api/v1/push"
+      }
+      external_labels = { owner = "${local.owner}", workspace = "${local.ws}" }
+    }
+
+    discovery.relabel "metrics" {
+      targets = discovery.docker.containers.targets
+      rule {
+        source_labels = ["__meta_docker_container_label_metrics_central"]
+        regex         = "[0-9]+"
+        action        = "keep"
+      }
+      rule {
+        source_labels = ["__meta_docker_network_ip", "__meta_docker_container_label_metrics_central"]
+        separator     = ":"
+        target_label  = "__address__"
+      }
+      rule {
+        source_labels = ["__meta_docker_container_label_metrics_path"]
+        regex         = "(.+)"
+        target_label  = "__metrics_path__"
+      }
+      rule {
+        source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+        target_label  = "project"
+      }
+      rule {
+        source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+        target_label  = "service"
+      }
+      rule {
+        source_labels = ["__meta_docker_container_name"]
+        regex         = "/(.*)"
+        target_label  = "container"
+      }
+    }
+
+    prometheus.scrape "containers" {
+      targets         = discovery.relabel.metrics.output
+      scrape_interval = "30s"
+      forward_to      = [prometheus.remote_write.central.receiver]
+    }
+
+    prometheus.remote_write "central" {
+      endpoint {
+        url = "${local.intake}/api/v1/write"
+      }
+      external_labels = { owner = "${local.owner}", workspace = "${local.ws}" }
+    }
+  EOT
   # entry of this workspace in the central pgAdmin (servers.json format, no password)
   pgadmin_file = "${var.pgadmin_dir}/servers.d/${local.owner}--${local.ws}.json"
   pgadmin_entry = jsonencode({
@@ -241,7 +535,7 @@ locals {
     Host                 = "coder-${local.owner}-${local.ws}"
     Port                 = 5432
     MaintenanceDB        = "postgres" # always there; pgAdmin lists every database of the server
-    Username             = data.coder_parameter.db_user.value
+    Username             = local.db_user
     ConnectionParameters = { sslmode = "prefer", connect_timeout = 10 }
   })
 }
@@ -277,7 +571,7 @@ resource "terraform_data" "folders" {
 # pgAdmin entry: exists while the workspace runs (count = start_count) — written on start,
 # removed on stop/delete; the service workspace (pgAdmin) picks changes up within seconds.
 resource "terraform_data" "pgadmin_entry" {
-  count            = var.pgadmin_dir != "" ? data.coder_workspace.me.start_count : 0
+  count            = var.pgadmin_dir != "" && local.db ? data.coder_workspace.me.start_count : 0
   triggers_replace = [local.pgadmin_file, local.pgadmin_entry]
   input            = { file = local.pgadmin_file }
   provisioner "local-exec" {
@@ -293,7 +587,8 @@ resource "terraform_data" "pgadmin_entry" {
 resource "coder_agent" "main" {
   arch = data.coder_provisioner.me.arch
   os   = "linux"
-  env = {
+  # free variables (parameter) first: the template's own ones win
+  env = merge(local.user_env, {
     GIT_AUTHOR_NAME     = coalesce(data.coder_workspace_owner.me.full_name, data.coder_workspace_owner.me.name)
     GIT_AUTHOR_EMAIL    = data.coder_workspace_owner.me.email
     GIT_COMMITTER_NAME  = coalesce(data.coder_workspace_owner.me.full_name, data.coder_workspace_owner.me.name)
@@ -304,14 +599,7 @@ resource "coder_agent" "main" {
     # app data of the compose services: bind mounts below $DATA_DIR (parameter Data)
     DATA_DIR  = "/data"
     DATA_MODE = local.data_mode
-    # the project's postgres (parameters): the compose file creates its user with these, published
-    # on port 5432 of the workspace. No $PGDATABASE: psql then opens the database named like the
-    # user — the one postgres creates when POSTGRES_DB is not set; `psql -d <db>` for the others.
-    PGHOST     = "localhost"
-    PGPORT     = "5432"
-    PGUSER     = data.coder_parameter.db_user.value
-    PGPASSWORD = data.coder_parameter.db_password.value
-  }
+  }, local.db_env)
   startup_script = <<-EOT
     set -e
     # Docker inside the workspace (Sysbox): its data lives in the bind-mounted /var/lib/docker.
@@ -328,6 +616,19 @@ resource "coder_agent" "main" {
         fi
       done
       sudo find /data -mindepth 1 -delete
+    fi
+    # Collector for the central logs + metrics (parameter): recreated on every start, so a new
+    # image or setting takes effect; removed when switched off.
+    docker rm -f coder-collector >/dev/null 2>&1 || true
+    if [ "${local.collect}" = "true" ]; then
+      mkdir -p "$HOME/.config/coder-collector"
+      echo '${base64encode(local.alloy_conf)}' | base64 -d > "$HOME/.config/coder-collector/config.alloy"
+      docker run -d --name coder-collector --restart unless-stopped --network host \
+        -v /var/run/docker.sock:/var/run/docker.sock:ro \
+        -v "$HOME/.config/coder-collector:/etc/alloy:ro" \
+        ${var.alloy_image} run --server.http.listen-addr=127.0.0.1:12345 \
+        --storage.path=/var/lib/alloy/data /etc/alloy/config.alloy >/dev/null \
+        || echo "WARNING: the log/metrics collector did not start — docker logs coder-collector"
     fi
     # Tools the base image lacks (the root filesystem is rebuilt on every start, the home stays).
     if ! command -v tmux >/dev/null; then
@@ -391,6 +692,20 @@ resource "coder_agent" "main" {
         fi
       ) || true
     fi
+    # Starter project (parameters): only into a project folder that holds nothing but what a new
+    # GitHub repository brings (.git, README, LICENSE, .gitignore) — and even then a file that is
+    # there is never overwritten. Not committed: that is the owner's (or Claude's) call.
+    if [ "${local.starter_on}" = "true" ] && [ -d "${local.workdir}" ]; then
+      others=$(ls -A "${local.workdir}" | grep -vxE '\.git|README(\.md)?|LICENSE(\.md|\.txt)?|\.gitignore' || true)
+      if [ -z "$others" ]; then
+        write_new() { [ -e "$1" ] && return 0; mkdir -p "$(dirname "$1")"; echo "$2" | base64 -d > "$1"; }
+        ( cd "${local.workdir}"
+          ${indent(10, local.starter_writes)}
+          chmod +x .coder/autostart.sh
+        )
+        echo "starter project written to ${local.workdir} (backend: ${local.starter_backend}, frontend: ${local.starter_frontend}, database: ${data.coder_parameter.database.value})"
+      fi
+    fi
     # What every Claude session should know about this workspace: a managed file, imported by
     # ~/.claude/CLAUDE.md (your own notes there stay untouched).
     mkdir -p "$HOME/.claude" "$HOME/.local/state"
@@ -437,24 +752,33 @@ resource "coder_agent" "main" {
       Host pattern: `<slug>--main--${local.ws}--${local.owner}.${var.apps_domain}`, slug = app
       (App button), pub-P, pubsso-P, prisso-P, pri-P. public = anyone, no login; public-sso =
       Authentik login; private-sso / private = Coder login over the tailnet. The owner changes
-      the parameters in Coder (workspace settings); it restarts the workspace.
+      the parameters in Coder (workspace settings); it restarts the workspace. Prefer ONE port
+      for the browser (the frontend forwards /api/ to the backend: no CORS, one origin); a
+      service that must be opened on its own (admin UI, API docs, Vite dev server) gets its
+      own published port — ask the owner to add it to App shares (`3001=private` = only the
+      owner, like the App button) instead of assuming a URL exists.
     - Apps that log in against Authentik themselves: the issuer is `$OIDC_ISSUER_BASE` + the
       client id `coder-<name>` (declared by the owner in Ansible: coder_oidc_apps); share the
       port as public.
-    - Database: ONE postgres from the compose file, with the workspace's user `$PGUSER` and
-      password `$PGPASSWORD` (parameters — the owner may change them; every workspace start
-      syncs them into the running database, by hand: `pg-sync-user`), published on port 5432:
-      `environment: { POSTGRES_USER: $${PGUSER}, POSTGRES_PASSWORD: $${PGPASSWORD}, POSTGRES_DB: <name> }`,
-      `ports: ["5432:5432"]` (no 127.0.0.1 — the central pgAdmin connects to it over the server's
-      workspace network and shows every database in it; other workspaces cannot reach it).
-      The database name(s) are the project's choice: POSTGRES_DB creates the first one, more go
-      into init scripts (`./db/init:/docker-entrypoint-initdb.d:ro`, `CREATE DATABASE ...;` —
-      they run only while the data folder is empty) or migrations. Several databases = one
-      postgres with several databases, not several postgres containers (only port 5432 is
-      listed in pgAdmin). Never hard-code other credentials; the app gets them from the same
-      variables. `psql` connects without arguments (`-d <db>` for another database).
-      Never share port 5432 as an app (App shares).
+    ${local.md_database}
+    - Environment variables of the owner (parameter, KEY=value lines): ${length(local.user_env) == 0 ? "none set" : join(", ", sort(keys(local.user_env)))}.
+      They are set in every shell and for `docker compose` (`$${KEY}` in compose.yaml); pass
+      them on to a service under `environment:`. Changing them is the owner's job (workspace
+      settings, restarts the workspace) — do not write them into files in git.
+    - Starter project (parameters "Starter: backend/frontend", now `${local.starter_backend}` /
+      `${local.starter_frontend}`): written once into an EMPTY project folder on a start —
+      compose.yaml, backend/ (GET /api/hello, /api/db), frontend/ (nginx on port 3000, forwards
+      /api/), db/ (Liquibase, with a database), .coder/autostart.sh, README.md. Dockerfiles are
+      multi-stage where there is a build step (React, Spring/Maven): build stage + slim runtime. After that it is ordinary project code; the
+      parameters do nothing more.
     - Memory (parameter) covers the workspace AND all its containers.
+    - Central logs & metrics (${local.collect ? "ON in this workspace" : "OFF in this workspace (parameter)"}): a collector in this
+      workspace's Docker sends LABELLED compose services to "Logs & metrics" (Grafana in the
+      service workspace, every Coder user can look). Opt-in per service in the compose file:
+      `labels: { logs.central: "true" }` (its stdout/stderr), `metrics.central: "<port>"` (+
+      optional `metrics.path: "/metrics"`) for a Prometheus endpoint inside the container. Label
+      app services (backend, frontend), not databases or helpers. Never log secrets. In Grafana:
+      Loki `{workspace="${local.ws}", service="backend"}`, Prometheus `{workspace="${local.ws}"}`.
     - Browser tests: the MCP server `playwright` (headless Chromium in this workspace's Docker,
       it reaches the app at http://localhost:<port>) — navigate, click, fill in, and
       `browser_take_screenshot` to look at the result. Use it to check what you built. Saved
@@ -512,7 +836,11 @@ resource "coder_agent" "main" {
     mkdir -p "$(dirname "$state")"; echo "$PGUSER" > "$state"
     SCRIPT
     chmod +x "$HOME/.local/bin/pg-sync-user"
-    "$HOME/.local/bin/pg-sync-user" || true
+    if [ "${local.db}" = "true" ]; then
+      "$HOME/.local/bin/pg-sync-user" || true
+    else
+      rm -f "$HOME/.local/bin/pg-sync-user"
+    fi
     # Claude in tmux with Remote Control — once logged in (the first login is interactive:
     # open the "Claude" app or run `claude` in a terminal).
     if [ -f "$HOME/.claude/.credentials.json" ] && ! tmux has-session -t claude 2>/dev/null; then
@@ -566,8 +894,10 @@ resource "coder_app" "claude" {
   slug         = "claude"
   display_name = "Claude"
   icon         = "/icon/claude.svg"
-  # attach to the session (Remote Control: the same conversation in the Claude app)
-  command = "tmux new-session -A -s claude -c ${local.workdir} \"$HOME/.local/bin/claude --continue --rc '${local.ws}' || $HOME/.local/bin/claude --rc '${local.ws}'; exec bash\""
+  # attach to the session (Remote Control: the same conversation in the Claude app). On the
+  # first start the button can be opened while the startup script still installs Claude Code /
+  # clones the project — wait for both (max. 5 min) instead of failing into a bare shell.
+  command = "for i in $(seq 150); do [ -x \"$HOME/.local/bin/claude\" ] && [ -d ${local.workdir} ] && break; [ $i = 1 ] && echo 'Waiting for the workspace start (installing Claude Code, cloning the project) ...'; sleep 2; done; tmux new-session -A -s claude -c ${local.workdir} \"$HOME/.local/bin/claude --continue --rc '${local.ws}' || $HOME/.local/bin/claude --rc '${local.ws}'; exec bash\""
   order   = 2
 }
 

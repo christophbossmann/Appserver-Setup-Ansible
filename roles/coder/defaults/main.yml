@@ -39,10 +39,38 @@ coder_pgadmin_ip: "172.21.0.10"                # the service workspace (its apps
 coder_services_owner: ""
 coder_services_workspace: services
 coder_services_dir: "{{ data_root_dev | default('/srv/dev') }}/coder/services"
-coder_services_idle_minutes: 60   # stops after this long without use (template default TTL)
+coder_services_idle_minutes: 0    # idle stop in minutes (template default TTL); 0 = always on — a stopped
+                                  # workspace can only be started by its owner/admins, not by the other users
 coder_pgadmin_image: "dpage/pgadmin4:{{ pgadmin_version | default('9.16') }}"
+# Central logs + metrics of the workspace apps (service workspace): Loki + Prometheus + Grafana
+# beside pgAdmin, behind a filter that only lets data IN (Loki push, Prometheus remote write) on
+# coder_observability_port of the service workspace's address. A collector (Grafana Alloy) in
+# every docker-compose-dev workspace (parameter, on by default) sends what is labelled:
+# logs.central=true (logs), metrics.central=<port> (+ metrics.path) (Prometheus metrics).
+# Grafana is a shared app (every Coder user, no login of its own). Logs/metrics churn: kept on
+# the cache volume (no snapshots), coder_observability_retention long; Grafana's own data
+# beside pgAdmin's.
+coder_observability_enabled: true
+coder_observability_retention: "7d"
+coder_observability_port: 3500                 # the filter (nginx) on the service workspace's address
+coder_observability_dir: "{{ (cache_root ~ '/coder-observability') if cache_root is defined else (coder_services_dir ~ '/observability') }}"
+coder_loki_image: "grafana/loki:3.7.10"
+coder_alloy_image: "grafana/alloy:v1.22.0"
+coder_observability_gateway_image: "nginx:1.30.7-alpine"
+coder_observability_prometheus_image: "{{ prometheus_image | default('prom/prometheus:v3.12.0') }}"
+coder_observability_grafana_image: "{{ grafana_image | default('grafana/grafana:13.2.3') }}"
 # Templates to remove from coder (e.g. renamed ones) — only when no workspace uses them
 coder_templates_absent: []
 # Replace an existing workspace network that lacks the settings above (stops the running
 # workspaces, starts them again at the end): -e coder_ws_recreate=true
 coder_ws_recreate: false
+# Git access from the workspaces (Coder "external auth"): one entry per provider, e.g. ONE GitHub
+# App installed on selected repositories only (its tokens reach just those). Every user logs in
+# once (Account -> External Authentication); git in the workspaces gets the token via
+# GIT_ASKPASS, nothing is stored in the home. Entry: {id, type, client_id, client_secret,
+# display_name?, regex? (several entries on one host), extra? {SUFFIX: value} -> _<SUFFIX>}.
+# Server side only — the templates need nothing (the agent sets GIT_ASKPASS in every workspace). [] = none.
+coder_external_auth: []
+# Encrypts the tokens in coder's database (comma-separated base64 32-byte keys, first = current).
+# A Coder Premium feature — "" = off (OSS).
+coder_external_token_keys: ""

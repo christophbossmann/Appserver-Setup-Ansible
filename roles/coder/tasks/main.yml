@@ -30,7 +30,9 @@
     mode: "0750"
   loop: [ "{{ coder_homes_dir }}", "{{ coder_wsdb_dir }}", "{{ coder_wsdata_dir }}", "{{ coder_wsdocker_dir }}",
           "{{ coder_services_dir }}", "{{ coder_services_dir }}/pgadmin",
-          "{{ coder_services_dir }}/pgadmin/data", "{{ coder_services_dir }}/pgadmin/servers.d" ]
+          "{{ coder_services_dir }}/pgadmin/data", "{{ coder_services_dir }}/pgadmin/servers.d",
+          "{{ coder_services_dir }}/grafana", "{{ coder_observability_dir }}",
+          "{{ coder_observability_dir }}/loki", "{{ coder_observability_dir }}/prometheus" ]
 
 # Docker creates a missing bind source as root — a per-user folder (<dir>/<user>) made that way
 # would keep the server (uid 1000) from creating the workspace folders in it. Only this one
@@ -55,9 +57,21 @@
   failed_when: false
   check_mode: false
 
+# A server that does not answer (stopped, crash-looping) is NOT a fresh install: then the
+# deployed compose file decides — password login stays off when it is off there.
+- name: Password login already off in the deployed compose file?
+  ansible.builtin.command: grep -q 'CODER_DISABLE_PASSWORD_AUTH. "true"' /opt/coder/docker-compose.yml
+  register: _coder_pw_off_deployed
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
 - name: Password login switch for the compose file
   ansible.builtin.set_fact:
-    coder_password_auth_disabled: "{{ not (coder_enable_password_auth | bool) and ((_coder_first_before.status | default(0)) == 200) }}"
+    coder_password_auth_disabled: >-
+      {{ not (coder_enable_password_auth | bool)
+         and ((_coder_first_before.status | default(0)) == 200
+              or ((_coder_first_before.status | default(0)) != 404 and _coder_pw_off_deployed.rc == 0)) }}
 
 # ---- workspace network -----------------------------------------------------------------------
 # Workspaces must not reach each other: their network has inter-container traffic off (icc) and
@@ -224,8 +238,14 @@
           {{ coder_dir }}/server-home lost?). Log it in with a token of an owner:
           docker exec -it coder coder login http://localhost:7080  — see roles/coder/README.md.
 
+    # decided ONCE: a block's `when` is evaluated again for every task in it, and the switch
+    # below changes coder_password_auth_disabled — the stack task would then be skipped
+    - name: Password login to be switched off now?
+      ansible.builtin.set_fact:
+        _coder_pw_turn_off: "{{ not (coder_enable_password_auth | bool) and not (coder_password_auth_disabled | bool) }}"
+
     - name: Password login off now that the admin exists
-      when: not (coder_enable_password_auth | bool) and not (coder_password_auth_disabled | bool)
+      when: _coder_pw_turn_off | bool
       block:
         - name: Switch
           ansible.builtin.set_fact:
@@ -300,6 +320,16 @@
       pgadmin_dir={{ (coder_services_dir ~ '/pgadmin') if (coder_services_owner | length > 0) else '' }}
       pgadmin_ip={{ coder_pgadmin_ip }}
       pgadmin_image={{ coder_pgadmin_image }}
+      observability={{ (coder_observability_enabled | bool and coder_services_owner | length > 0) | lower }}
+      observability_dir={{ coder_observability_dir }}
+      observability_port={{ coder_observability_port }}
+      observability_retention={{ coder_observability_retention }}
+      grafana_dir={{ coder_services_dir }}/grafana
+      loki_image={{ coder_loki_image }}
+      alloy_image={{ coder_alloy_image }}
+      gateway_image={{ coder_observability_gateway_image }}
+      prometheus_image={{ coder_observability_prometheus_image }}
+      grafana_image={{ coder_observability_grafana_image }}
   loop: "{{ coder_templates }}"
   register: _coder_tpl_vars
 
@@ -335,9 +365,9 @@
   changed_when: true
 
 # ---- service workspace -----------------------------------------------------------------------
-# Applications shared by every Coder user (template service-workspace): it stops when nobody used
-# it for coder_services_idle_minutes (default TTL; Coder extends it while an app is in use), and
-# it is created for coder_services_owner when missing (started by the creation, then idle-stop).
+# Applications shared by every Coder user (template service-workspace): it runs all the time
+# (coder_services_idle_minutes 0 — only its owner/admins could start a stopped one), or stops after
+# that many idle minutes. Created for coder_services_owner when missing.
 - name: Service workspace
   when: "'service-workspace' in coder_templates and not ansible_check_mode"
   block:
@@ -389,6 +419,41 @@
         argv: [docker, exec, coder, coder, update,
                "{{ coder_services_owner }}/{{ coder_services_workspace }}"]
       when: _coder_svc_outdated | bool
+      changed_when: true
+
+    # the template default only applies to NEW workspaces — the existing one keeps the stop time
+    # it was created with, so it is aligned here ("manual" = no automatic stop)
+    - name: Service workspace — idle stop of the existing workspace
+      ansible.builtin.command:
+        argv: [docker, exec, coder, coder, schedule, stop,
+               "{{ coder_services_owner }}/{{ coder_services_workspace }}",
+               "{{ (coder_services_idle_minutes ~ 'm') if (coder_services_idle_minutes | int) > 0 else 'manual' }}"]
+      when:
+        - _coder_svc_exists | bool
+        - (_coder_svc_ws[0].ttl_ms | default(0, true) | int) != (coder_services_idle_minutes | int) * 60000
+      register: _coder_svc_sched
+      changed_when: true
+
+    # a new stop time only applies from the next build — a running build keeps its deadline
+    - name: Service workspace — restart so the new stop time applies to the running build
+      ansible.builtin.command:
+        argv: [docker, exec, coder, coder, restart, --yes,
+               "{{ coder_services_owner }}/{{ coder_services_workspace }}"]
+      when:
+        - _coder_svc_sched is changed
+        - not (_coder_svc_outdated | bool)   # `coder update` above made a new build already
+        - (_coder_svc_ws[0].latest_build.status | default('')) == 'running'
+      changed_when: true
+
+    - name: Service workspace — start it when it is stopped (always on)
+      ansible.builtin.command:
+        argv: [docker, exec, coder, coder, start, --yes,
+               "{{ coder_services_owner }}/{{ coder_services_workspace }}"]
+      when:
+        - (coder_services_idle_minutes | int) == 0
+        - _coder_svc_exists | bool
+        - not (_coder_svc_outdated | bool)   # `coder update` above starts it anyway
+        - (_coder_svc_ws[0].latest_build.status | default('')) == 'stopped'
       changed_when: true
 
 # ---- cleanup of deleted workspaces -----------------------------------------------------------

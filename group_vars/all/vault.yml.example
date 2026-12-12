@@ -62,6 +62,7 @@ vault_komodo_init_admin_password: "CHANGEME"  # applied on first start only
 # --- Coder (stacks/coder) -----------------------------------------------------
 vault_coder_db_password: "CHANGEME"           # its own postgres (coder-postgres): openssl rand -hex 24
 vault_coder_admin_password: "CHANGEME"        # bootstrap admin (break-glass; normal login is Authentik): openssl rand -base64 24
+vault_coder_github_app_client_secret: "CHANGEME"   # only with coder_external_auth: client secret of the GitHub App (generated on GitHub)
 # (OIDC client secret: vault_authentik_oauth_coder_secret, with the other OIDC secrets)
 
 # --- Grafana ------------------------------------------------------------------

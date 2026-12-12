@@ -58,13 +58,43 @@ workspaces are stopped (homes and data stay), coder and the network are recreate
 workspaces started again. Run `hardening` before (or with) `coder`, otherwise the agents can't
 reach the server on the new network.
 
+## Git access (external auth, selected repositories only)
+
+`coder_external_auth` lists the git providers of the server. For GitHub use a **GitHub App** (not
+an OAuth App, not the Coder SSH key in the GitHub account — both reach ALL repositories): its
+tokens reach only the repositories the app is installed on, and only as far as the user may.
+Coder's own default GitHub provider is always off.
+
+Create the app once on GitHub (*Settings → Developer settings → GitHub Apps → New*; it lives
+on GitHub, a rebuilt server needs nothing but the values below):
+
+- **Homepage URL:** the Coder URL. **Callback URL:** `<coder URL>/external-auth/<id>/callback`
+  (`<id>` = the entry's `id`, e.g. `github`). "Expire user authorization tokens" on (Coder
+  refreshes them); "Request user authorization during installation" and device flow off.
+- **Webhook:** off (uncheck *Active*).
+- **Repository permissions:** *Contents: Read and write* (*Metadata: Read* comes with it).
+  Optional: *Workflows: Read and write* — only to push changes to `.github/workflows/`.
+- **Where can it be installed:** *Only on this account*; *Any account* lets other users
+  install it on their own repositories (one app serves every Coder user).
+- Generate a **client secret** → vault (`vault_coder_github_app_client_secret`); the client ID
+  goes into `coder_external_auth` as is.
+- **Install App** → *Only select repositories*. Adding or removing repositories later happens
+  there (*Installed GitHub Apps → Configure*), nothing changes in Coder.
+
+Every user then logs in once (*Account → External Authentication*). Git in the workspaces gets
+the token through `GIT_ASKPASS`, which the agent sets in every workspace (repositories over
+`https://`) — the templates need nothing for it, and nothing lands in the home. Without the
+login, git on a private repository prints the login link. The tokens are stored in coder's
+database — `coder_external_token_keys` encrypts them, but that is a Coder Premium feature (off).
+
 ## Service workspace (shared applications)
 
 Template `service-workspace`, workspace `coder_services_workspace` of `coder_services_owner` —
 the role creates it when missing (and removes renamed templates listed in
 `coder_templates_absent`). An agent container plus one container per application on a network
-of their own; the app buttons are shared `authenticated` (every Coder user). It stops after
-`coder_services_idle_minutes` without use; opening an app starts it again.
+of their own; the app buttons are shared `authenticated` (every Coder user). It runs all the
+time (`coder_services_idle_minutes: 0`): a stopped workspace can only be started by its owner
+or an admin, the other users would find a dead app.
 
 - **pgAdmin** (first application): desktop mode (no login of its own), saving passwords off. The
   docker-compose-dev workspaces list themselves: while one runs, its template writes
@@ -72,6 +102,16 @@ of their own; the app buttons are shared `authenticated` (every Coder user). It 
   password), a loader in the pgAdmin container loads the folder on every change. Connecting
   needs the workspace's database password (its parameter). Only the service workspace
   (`coder_pgadmin_ip`; its apps share the agent's network namespace) may reach port 5432.
+- **Logs & metrics** (`coder_observability_enabled`): Loki + Prometheus + Grafana, kept
+  `coder_observability_retention` (7 days) on the cache volume (no snapshots). Grafana is the
+  shared "Logs & metrics" button (anonymous editor — Coder decides who gets there). In every
+  docker-compose-dev workspace a collector (Grafana Alloy, parameter "Central logs & metrics",
+  on by default) sends only LABELLED compose services: `logs.central: "true"` (stdout/stderr),
+  `metrics.central: "<port>"` (+ `metrics.path`) for a Prometheus endpoint; labels `owner`,
+  `workspace`, `project`, `service`, `container`. The workspaces reach the service workspace
+  only on `coder_observability_port`, where a filter (nginx) accepts nothing but Loki push and
+  Prometheus remote write — reading the data is only possible through Grafana. The firewall
+  rule for that port comes from `hardening_docker_bridge_allow` (run `hardening` with `coder`).
 
 ## DNS + certificate (once per host)
 
@@ -99,6 +139,21 @@ app (or run `claude` in a terminal), log in with the claude.ai subscription, ans
   project folder, autostart, URLs and share levels, database, Docker/Compose and where data must
   live (compose: bind mounts below `./.data/` — in the home, with snapshots; named volumes only
   for caches, they live in the workspace's Docker without snapshots).
+- **Form (docker-compose-dev)**: *Database* `postgres` (default — user and password fields,
+  `$PGUSER`/`$PGPASSWORD`, pgAdmin entry, `pg-sync-user`) or `none` (all of that left out);
+  *Environment variables* — one `KEY=value` per line, set in every shell and for
+  `docker compose`; the template's own variables win; visible to Coder admins, so no real
+  secrets.
+- **Starter project (docker-compose-dev)**: *Starter: backend* (FastAPI / Node / Spring Boot
+  with Maven) and *Starter: frontend* (plain JS / React + Vite) write a hello-world project —
+  `compose.yaml` (with the chosen database, `logs.central` labels), `backend/`
+  (`GET /api/hello`, `/api/db`), `frontend/` (nginx on port 3000, forwards `/api/`), with a
+  database `db/` (Liquibase — the standard migration tool: formatted-SQL changesets, a
+  `migrate` service runs before the backend), `.coder/autostart.sh`, `README.md`; multi-stage
+  Dockerfiles where there is a build step (React, Spring) —
+  on a start into a project folder that is EMPTY (only `.git`, README, LICENSE, `.gitignore`
+  allowed). Never over an existing file, never committed. Files: `starter/` next to the
+  template's `main.tf`.
 - **Autostart**: `<project>/.coder/autostart.sh` (fallback `~/.autostart.sh`) runs on every start,
   in the compose template after Docker is up — e.g. `docker compose up -d --build`. Log:
   `~/.local/state/autostart.log`. Claude may edit it like any project file.

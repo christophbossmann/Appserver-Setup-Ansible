@@ -1,0 +1,65 @@
+# Starter project (written once by the Coder template docker-compose-dev) — your project now.
+# Runs the same way on a real host: data below $DATA_DIR (in the workspace /data, elsewhere ./.data).
+services:
+%{ if db ~}
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: $${PGUSER:-app}
+      POSTGRES_PASSWORD: $${PGPASSWORD:?set PGPASSWORD}
+      POSTGRES_DB: app
+    # published on the workspace: the central pgAdmin connects here
+    ports: ["5432:5432"]
+    volumes:
+      - $${DATA_DIR:-./.data}/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${PGUSER:-app} -d app"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  # Schema migrations (Liquibase, db/changelog/): runs `update` on every `up`, then exits —
+  # already applied changesets are skipped. The backend waits for it.
+  migrate:
+    build: ./db
+    environment:
+      LIQUIBASE_COMMAND_URL: jdbc:postgresql://db:5432/app
+      LIQUIBASE_COMMAND_USERNAME: $${PGUSER:-app}
+      LIQUIBASE_COMMAND_PASSWORD: $${PGPASSWORD:?set PGPASSWORD}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+%{ endif ~}
+%{ if backend ~}
+  backend:
+    build: ./backend
+%{ if db ~}
+    environment:
+      PGHOST: db
+      PGPORT: "5432"
+      PGUSER: $${PGUSER:-app}
+      PGPASSWORD: $${PGPASSWORD:?set PGPASSWORD}
+      PGDATABASE: app
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+%{ endif ~}
+    ports: ["${frontend ? "8000" : "3000"}:8000"]
+    labels:
+      logs.central: "true"
+    restart: unless-stopped
+%{ endif ~}
+%{ if frontend ~}
+  frontend:
+    build: ./frontend
+%{ if backend ~}
+    depends_on:
+      - backend
+%{ endif ~}
+    ports: ["3000:80"]
+    labels:
+      logs.central: "true"
+    restart: unless-stopped
+%{ endif ~}

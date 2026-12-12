@@ -1,0 +1,5 @@
+# Master changelog: applies every file in changelog/ in name order (001-..., 002-..., ...).
+databaseChangeLog:
+  - includeAll:
+      path: changelog/
+      relativeToChangelogFile: true

@@ -6,6 +6,11 @@ services:
     image: {{ coder_image }}
     container_name: coder
     restart: unless-stopped
+    # appended to the image's entrypoint (/opt/coder server). Coder's built-in GitHub provider for
+    # git (on unless disabled) runs through Coder's own OAuth app = access to ALL repos of a user —
+    # off; git access comes from coder_external_auth. A FLAG, not the env variable: coder reads
+    # every CODER_EXTERNAL_AUTH_* variable as a numbered provider and refuses to start.
+    command: ["--external-auth-github-default-provider-enable=false"]
     # the image runs as uid 1000; the docker group of the HOST lets it use the socket
     # (= root-equivalent on the host -> the dashboard is tailnet-only + SSO)
     group_add:
@@ -40,6 +45,27 @@ services:
       # Coder's built-in default GitHub login (on unless disabled) would be a second way in,
       # around Authentik — off: Authentik (OIDC) is the only login
       CODER_OAUTH2_GITHUB_DEFAULT_PROVIDER_ENABLE: "false"
+{% for a in coder_external_auth | default([]) %}
+{% set _n = loop.index0 %}
+      # git provider "{{ a.id }}" (coder_external_auth)
+      CODER_EXTERNAL_AUTH_{{ _n }}_ID: {{ a.id | to_json }}
+      CODER_EXTERNAL_AUTH_{{ _n }}_TYPE: {{ a.type | to_json }}
+      CODER_EXTERNAL_AUTH_{{ _n }}_CLIENT_ID: {{ a.client_id | replace('$', '$$') | to_json }}
+      CODER_EXTERNAL_AUTH_{{ _n }}_CLIENT_SECRET: {{ a.client_secret | replace('$', '$$') | to_json }}
+{% if a.display_name is defined %}
+      CODER_EXTERNAL_AUTH_{{ _n }}_DISPLAY_NAME: {{ a.display_name | to_json }}
+{% endif %}
+{% if a.regex is defined %}
+      CODER_EXTERNAL_AUTH_{{ _n }}_REGEX: {{ a.regex | replace('$', '$$') | to_json }}
+{% endif %}
+{% for k, v in (a.extra | default({})).items() %}
+      CODER_EXTERNAL_AUTH_{{ _n }}_{{ k | upper }}: {{ (v | string) | replace('$', '$$') | to_json }}
+{% endfor %}
+{% endfor %}
+{% if coder_external_token_keys | default('') | length > 0 %}
+      # encrypts the git/OIDC tokens in coder's database (Coder Premium feature)
+      CODER_EXTERNAL_TOKEN_ENCRYPTION_KEYS: {{ coder_external_token_keys | to_json }}
+{% endif %}
       # off until the bootstrap admin exists (roles/coder), then on: OIDC is the only way in
       CODER_DISABLE_PASSWORD_AUTH: "{{ coder_password_auth_disabled | default(false) | bool | lower }}"
     volumes:

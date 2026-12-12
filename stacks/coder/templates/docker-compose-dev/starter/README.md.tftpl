@@ -1,0 +1,52 @@
+# Starter project
+
+Written once by the Coder template `docker-compose-dev` into an empty project — from here on it
+is an ordinary project: change, rename or delete anything.
+
+| Part | What | Port |
+|---|---|---|
+%{ if frontend ~}
+| `frontend/` | ${frontend_name}, served by nginx (forwards `/api/` to the backend) | 3000 |
+%{ endif ~}
+%{ if backend ~}
+| `backend/` | ${backend_name}: `GET /api/hello`, `GET /api/db` | ${frontend ? "8000" : "3000"} |
+%{ endif ~}
+%{ if db ~}
+| `db` | PostgreSQL 17, database `app`, data in `$DATA_DIR/postgres` | 5432 |
+| `db/` → `migrate` | Liquibase: applies `db/changelog/*.sql` before the backend starts | — |
+%{ endif ~}
+
+## Run
+
+```bash
+docker compose up -d --build     # .coder/autostart.sh does this on every workspace start
+docker compose logs -f
+```
+
+Port 3000 is the workspace's "App" button. Every service with the label `logs.central: "true"`
+also shows up in "Logs & metrics" (Grafana in the service workspace).
+%{ if db ~}
+
+The database user and password come from `$PGUSER` / `$PGPASSWORD` (workspace parameters); on
+another host put them into `.env` (see `.env.example`).
+
+## Schema changes (Liquibase)
+
+The schema lives in `db/changelog/` as *formatted SQL* changesets, applied in file-name order
+by the `migrate` service on every `docker compose up -d --build` (already applied ones are
+skipped; the backend starts only after it succeeded).
+
+- A change = a **new** changeset: append `--changeset <author>:<id>` to a file or add
+  `db/changelog/002-<what>.sql`. Never edit a changeset that has run — Liquibase stops with a
+  checksum error. Add a `--rollback` line where it is easy.
+- Never change the schema by hand (psql, pgAdmin) — the next environment would not have it.
+- Status: `docker compose run --rm migrate status --verbose`.
+
+Liquibase 5 is under the Functional Source License (using it for your own applications is
+fine). The changelogs also run on the Apache-2.0 line 4.x: change the tag in `db/Dockerfile`.
+%{ endif ~}
+%{ if frontend_name == "React + Vite" && backend ~}
+
+Hot reload while working on the frontend: `cd frontend && npm install && npm run dev` (port
+5173, forwards `/api/` to the backend on port 8000).
+%{ endif ~}
