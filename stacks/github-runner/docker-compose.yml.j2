@@ -1,0 +1,48 @@
+# Self-hosted GitHub Actions runner(s) — roles/github_runner (README there).
+# Hardened: no Docker socket, non-root, no capabilities, read-only filesystem (work, logs and
+# temp in memory: nothing of a job stays), own network that hardening cuts off from the host,
+# the tailnet and private ranges. Its only way into the host: inbox (write) / outbox (read).
+services:
+{% for r in github_runners %}
+  gh-runner-{{ r.name }}:
+    image: {{ github_runner_image }}
+    container_name: gh-runner-{{ r.name }}
+    restart: unless-stopped
+    user: "1001:1001"
+    # the listener directly — run.sh only adds the self-update loop (off) and writes into
+    # the read-only runner folder
+    entrypoint: ["/home/runner/bin/Runner.Listener", "run"]
+    working_dir: /home/runner
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: {{ github_runner_memory }}
+    cpus: {{ github_runner_cpus }}
+    pids_limit: {{ github_runner_pids }}
+    tmpfs:
+      - /tmp:size=1g
+      - /home/runner/_work:size=2g,uid=1001,gid=1001
+      - /home/runner/_diag:size=256m,uid=1001,gid=1001
+    environment:
+      HOME: /tmp
+      DEPLOY_INBOX: /deploy/inbox
+      DEPLOY_OUTBOX: /deploy/outbox
+    volumes:
+{% for f in ['.runner', '.credentials', '.credentials_rsaparams', '.env', '.path'] %}
+      - {{ github_runner_dir }}/{{ r.name }}/config/{{ f }}:/home/runner/{{ f }}:ro
+{% endfor %}
+{% for kind in github_deploy_allow %}
+      - {{ github_runner_dir }}/{{ r.name }}/inbox/{{ kind }}:/deploy/inbox/{{ kind }}
+      - {{ github_runner_dir }}/{{ r.name }}/outbox/{{ kind }}:/deploy/outbox/{{ kind }}:ro
+{% endfor %}
+    networks: [{{ github_runner_network }}]
+{% endfor %}
+
+networks:
+  {{ github_runner_network }}:
+    name: {{ github_runner_network }}
+    driver_opts:
+      com.docker.network.bridge.name: {{ github_runner_bridge }}
+    ipam:
+      config:
+        - subnet: {{ github_runner_subnet }}

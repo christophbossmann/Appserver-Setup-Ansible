@@ -1,0 +1,14 @@
+# compose_stack settings for the GitHub runner(s). See roles/compose_stack/defaults/main.yml.
+# The folders (registration, inbox/outbox) are created by roles/github_runner.
+
+dir: /opt/github-runner
+
+# (command module: no pipes without sh -c) every runner container is running
+health_cmd: >-
+  sh -c 'test "$(docker ps -q --filter name=^gh-runner- --filter status=running | wc -l)" -eq {{ github_runners | length }}'
+health_retries: 10
+health_delay: 3
+
+status_msg: >-
+  GitHub runner(s) {{ github_runners | map(attribute='name') | join(', ') }} up — they hand
+  deployments over to /usr/local/sbin/github-deploy (journalctl -u 'github-deploy-*').
