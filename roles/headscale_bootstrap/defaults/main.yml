@@ -9,8 +9,9 @@ headscale_exit_node: false
 # Headplane. headscale_policy is the starting point: written when headscale has none yet (a new
 # install); afterwards Headplane's version stays. headscale_policy_enforce: true writes the repo
 # version on every run (Headplane edits are overwritten) — one-off: -e headscale_policy_enforce=true.
-# Every dump set on the Storage Box carries the live policy (headscale-policy.json); a restore
-# (restore_apps=headscale:RESTORE) puts it back.
+# Every dump set on the Storage Box carries headscale's whole state (sqlite incl. the live
+# policy, noise key; roles/storagebox_backup) and the policy alone (headscale-policy.json); a
+# restore (restore_apps=headscale:RESTORE, roles/box_restore) puts it back.
 headscale_policy_mode: database
 headscale_policy_enforce: false
 # A stricter policy with tagged servers (tailscale_node_tag in host_vars: servers start no

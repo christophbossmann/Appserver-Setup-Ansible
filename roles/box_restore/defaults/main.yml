@@ -18,6 +18,15 @@
 #   authentik:FRESH     nothing to do — the blueprints set authentik up new
 #   authentik:RESTORE   database (the blueprints + authentik_bootstrap then re-apply the
 #                       host's providers, URLs and passwords)
+#   headscale:FRESH     nothing to do — an empty tailnet, every device logs in again
+#   headscale:RESTORE   the VPN state from the dump set, put back BEFORE headscale and this
+#                       node start: headscale's database (nodes, users, keys, policy) + noise
+#                       key where this host is the vpn_controller, and this node's own
+#                       tailscaled.state (also on a host that joined another tailnet) — the
+#                       rebuilt server is the same control server and the same node, no device
+#                       logs in again. A live tailscale login is never replaced; an existing
+#                       headscale database only with -e restore_force=true. An older set that
+#                       has only headscale-policy.json: the policy alone.
 # restore_dump_set  YYYYmmdd-HHMMSS of a dump set on the box; empty = the newest
 #
 # Nothing on the box is deleted or overwritten: old folders are renamed aside

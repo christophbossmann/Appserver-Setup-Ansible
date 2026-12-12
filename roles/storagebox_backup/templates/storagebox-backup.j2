@@ -98,15 +98,33 @@ PY
     echo "saved nextcloud config values"
   fi
 {% endif %}
-{% if storagebox_backup_headscale_policy | bool %}
-  # Headscale's ACL policy lives in its database (edited in Headplane) — the one piece of it a
-  # rebuild should keep (users are declarative, devices simply log in again).
-  if [ -n "$(docker ps -q --filter name=^headscale$)" ] \
-     && docker exec headscale headscale policy get > "$dir/headscale-policy.json" 2>/dev/null \
-     && [ -s "$dir/headscale-policy.json" ]; then
-    chmod 600 "$dir/headscale-policy.json"; echo "saved headscale policy"
-  else
-    rm -f "$dir/headscale-policy.json"
+{% if storagebox_backup_headscale_state | bool %}
+  # The VPN state (roles/box_restore, headscale:RESTORE puts it back BEFORE headscale and this
+  # node start): with it a rebuilt server is the SAME control server (nodes, users, keys and the
+  # policy Headplane edits are in headscale's sqlite; the noise key is its identity towards the
+  # clients) and the SAME node (tailscaled.state) — no device logs in again. The sqlite copy
+  # goes through SQLite's backup API (consistent while headscale runs). The policy alone as
+  # json too, for a restore that wants only that.
+  if [ -n "$(docker ps -q --filter name=^headscale$)" ]; then
+    python3 - "{{ headscale_data_dir | default('/opt/headscale') }}/data/db.sqlite" "$dir/headscale.sqlite" <<'PY'
+import os, sqlite3, sys
+src = sqlite3.connect('file:%s?mode=ro' % sys.argv[1], uri=True)
+os.close(os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
+dst = sqlite3.connect(sys.argv[2])
+with dst: src.backup(dst)
+dst.close(); src.close()
+PY
+    install -m 600 "{{ headscale_data_dir | default('/opt/headscale') }}/data/noise_private.key" "$dir/headscale-noise_private.key"
+    if docker exec headscale headscale policy get > "$dir/headscale-policy.json" 2>/dev/null && [ -s "$dir/headscale-policy.json" ]; then
+      chmod 600 "$dir/headscale-policy.json"
+    else
+      rm -f "$dir/headscale-policy.json"
+    fi
+    echo "saved headscale state (sqlite $(du -h "$dir/headscale.sqlite" | cut -f1), noise key, policy)"
+  fi
+  if [ -s /var/lib/tailscale/tailscaled.state ]; then
+    install -m 600 /var/lib/tailscale/tailscaled.state "$dir/tailscaled.state"
+    echo "saved this node's tailscale identity"
   fi
 {% endif %}
   "${RCLONE[@]}" copy "$dir" "$REMOTE/db-dumps/$stamp" --transfers 4

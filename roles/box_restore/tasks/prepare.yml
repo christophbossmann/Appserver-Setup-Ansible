@@ -5,14 +5,14 @@
       - restore_confirm | default('') == 'YES'
       - _br_modes | length > 0
       - _br_modes.keys() | list | difference(['immich', 'nextcloud', 'authentik', 'headscale']) | length == 0
-      - (_br_modes.headscale | default('RESTORE')) == 'RESTORE'
       - _br_modes.values() | list | difference(['FRESH', 'RESTORE']) | length == 0
       - storagebox_enabled | default(false) | bool
       - _br_crypt | length > 0
     fail_msg: >-
       restore_apps needs <app>:<MODE> pairs without spaces — apps immich, nextcloud, authentik,
-      headscale (RESTORE only: its ACL policy); modes FRESH, RESTORE (got {{ _br_modes }}) — plus -e restore_confirm=YES and the Storage Box
-      with its rclone crypt remote on this host.
+      headscale (RESTORE: the VPN state — control server + this node's identity, or the policy
+      alone from an older set; FRESH: an empty tailnet); modes FRESH, RESTORE (got {{ _br_modes }})
+      — plus -e restore_confirm=YES and the Storage Box with its rclone crypt remote on this host.
 
 - name: The app's box layout must be the encrypted one
   ansible.builtin.assert:
@@ -75,18 +75,28 @@
       changed_when: false
       failed_when: _br_files.rc != 0 or (_br_set | length == 0)
 
+    # headscale: a set with headscale.sqlite carries the whole VPN state (+ noise key,
+    # tailscaled.state); an older set only the policy
+    - name: Does the set carry the headscale state?
+      ansible.builtin.set_fact:
+        _br_hs_state: "{{ 'headscale' in _br_restore and 'headscale.sqlite' in _br_files.stdout_lines }}"
+
     - name: Every restored app needs its dump in the set
       ansible.builtin.assert:
         that: (_br_need | difference(_br_files.stdout_lines)) | length == 0
         fail_msg: "Dump set {{ _br_set }} lacks {{ _br_need | difference(_br_files.stdout_lines) }}"
       vars:
-        _br_need: "{{ _br_restore | reject('equalto', 'headscale') | map('regex_replace', '$', '.dump') | list + (['headscale-policy.json'] if 'headscale' in _br_restore else []) }}"
+        _br_need: >-
+          {{ _br_restore | reject('equalto', 'headscale') | map('regex_replace', '$', '.dump') | list
+             + (['headscale-noise_private.key'] if (_br_hs_state | bool) else
+                (['headscale-policy.json'] if 'headscale' in _br_restore else [])) }}
 
     - name: Plan
       ansible.builtin.debug:
         msg: >-
           {{ _br_modes.items() | map('join', ':') | join(', ') }} — box folder
-          '{{ storagebox_root_path }}', dump set {{ _br_set }}{{ ' (+ Nextcloud config values)' if 'nextcloud-config.json' in _br_files.stdout_lines else '' }}.
+          '{{ storagebox_root_path }}', dump set {{ _br_set }}{{ ' (+ Nextcloud config values)' if 'nextcloud-config.json' in _br_files.stdout_lines else '' }}{{
+          ' (+ headscale state: control server + node identity)' if (_br_hs_state | bool) else (' (+ headscale policy only — older set)' if 'headscale' in _br_restore else '') }}.
           Old backup state set aside at the end (*.before-rebuild-{{ _br_stamp }}).
 
     - name: Download the dumps of the restored apps
@@ -95,7 +105,8 @@
           {{ _br_rclone + ['copy', _br_backup ~ '/db-dumps/' ~ _br_set, box_restore_work_dir ~ '/' ~ _br_set]
              + (_br_restore | reject('equalto', 'headscale') | map('regex_replace', '$', '.dump') | map('regex_replace', '^', '--include=') | list)
              + (['--include=nextcloud-config.json'] if 'nextcloud' in _br_restore else [])
-             + (['--include=headscale-policy.json'] if 'headscale' in _br_restore else []) }}
+             + (['--include=headscale-policy.json', '--include=headscale.sqlite', '--include=headscale-noise_private.key', '--include=tailscaled.state']
+                if 'headscale' in _br_restore else []) }}
       changed_when: true
 
     - name: Dump dir readable by root only
@@ -104,6 +115,105 @@
         state: directory
         mode: "0700"
         recurse: true
+
+# ---- headscale RESTORE: the VPN state back BEFORE the control server and this node start -------
+# The state lands in the stack's data dir before compose_stack starts headscale (the play order:
+# this phase runs before the headscale stack and tailscale_enrol), so the rebuilt server comes up
+# as the SAME control server — nodes, users, pre-auth keys (the controller's cached ones match
+# again), the headplane API key, the policy. A running control server is never overwritten.
+- name: Headscale — the control server's state from the dump set
+  when:
+    - _br_hs_state | default(false) | bool
+    - vpn_is_controller | default(true) | bool
+  vars:
+    _br_hs_dir: "{{ headscale_data_dir | default('/opt/headscale') }}/data"
+  block:
+    - name: Headscale — installed here already?
+      ansible.builtin.stat:
+        path: "{{ _br_hs_dir }}/db.sqlite"
+      register: _br_hs_db
+
+    - name: Headscale — refuse to replace an existing database (a rebuilt server has none)
+      ansible.builtin.assert:
+        that: (not _br_hs_db.stat.exists) or (restore_force | bool)
+        fail_msg: >-
+          {{ _br_hs_dir }}/db.sqlite exists — headscale runs here already. Replacing its state
+          on purpose: -e restore_force=true (stops headscale; everything since the dump set is gone).
+
+    - name: Headscale — stop it before its database is replaced (restore_force)
+      ansible.builtin.shell: "docker stop headscale headplane 2>/dev/null || true"
+      changed_when: true
+      when: _br_hs_db.stat.exists
+
+    - name: Headscale — data dir
+      ansible.builtin.file:
+        path: "{{ _br_hs_dir }}"
+        state: directory
+        mode: "0750"
+
+    - name: Headscale — database and noise key back
+      ansible.builtin.copy:
+        src: "{{ box_restore_work_dir }}/{{ _br_set }}/{{ item.src }}"
+        dest: "{{ _br_hs_dir }}/{{ item.dest }}"
+        remote_src: true
+        mode: "0600"
+      loop:
+        - { src: headscale.sqlite, dest: db.sqlite }
+        - { src: headscale-noise_private.key, dest: noise_private.key }
+      loop_control: { label: "{{ item.dest }}" }
+
+    - name: Headscale — no stale WAL / shm next to the restored database
+      ansible.builtin.file:
+        path: "{{ _br_hs_dir }}/db.sqlite{{ item }}"
+        state: absent
+      loop: ["-wal", "-shm"]
+
+    - name: Headscale — state restored (the policy is inside the database)
+      ansible.builtin.set_fact:
+        _br_hs_restored: true
+
+# This node's own identity (node key, tailnet IP): put back only while the node is logged out
+# (a live login always wins) and only together with the control server that knows it — the
+# restored headscale here, or the tailnet of another host this one joined (dev_setup). Then
+# tailscale_enrol finds the node logged in to the right control server and leaves it alone:
+# no new node, no stale "<host>-1" entry, the .int records keep their addresses.
+- name: Tailscale — this node's identity from the dump set
+  when:
+    - "'headscale' in _br_restore"
+    - "'tailscaled.state' in _br_files.stdout_lines"
+    - (_br_hs_restored | default(false) | bool) or not (vpn_is_controller | default(true) | bool)
+  block:
+    - name: Tailscale — logged in already?
+      ansible.builtin.command: tailscale status
+      register: _br_ts
+      changed_when: false
+      failed_when: false
+
+    - name: Tailscale — a live login wins, the identity is not replaced
+      ansible.builtin.debug:
+        msg: "tailscaled on {{ inventory_hostname }} is logged in — keeping its identity, tailscaled.state from the set not used."
+      when: _br_ts.rc == 0 and 'Logged out' not in _br_ts.stdout
+
+    - name: Tailscale — identity back
+      when: not (_br_ts.rc == 0 and 'Logged out' not in _br_ts.stdout)
+      block:
+        - name: Tailscale — stop tailscaled while its state is replaced
+          ansible.builtin.systemd:
+            name: tailscaled
+            state: stopped
+
+        - name: Tailscale — tailscaled.state back
+          ansible.builtin.copy:
+            src: "{{ box_restore_work_dir }}/{{ _br_set }}/tailscaled.state"
+            dest: /var/lib/tailscale/tailscaled.state
+            remote_src: true
+            mode: "0600"
+
+        - name: Tailscale — tailscaled with the restored identity
+          ansible.builtin.systemd:
+            name: tailscaled
+            state: started
+            enabled: true
 
 # Nextcloud's installer refuses a data folder that already holds files for its admin user —
 # set the data aside so this run installs into an empty folder; the business phase puts it

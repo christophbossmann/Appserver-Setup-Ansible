@@ -13,12 +13,12 @@
 #                                           adjust the node).
 #
 # NOTE: this role does NOT back up / restore the node's tailscaled.state identity.
-# On a rebuild the node re-enrols via an auth key (for a self-hosted Headscale: a
-# cached reusable pre-auth key). The identity-preserving state backup/restore was
-# intentionally removed — it only pays off when the control server is NOT co-located
-# / not yours (Tailscale cloud, a remote Headscale, a future dev<->prod cross-join).
-# See docs/tailscale-identity-backup.md for exactly how it worked and how to bring
-# it back (same role + a few vars — no separate role needed for a single client).
+# That is done with the Storage Box dump sets: roles/storagebox_backup saves it (with
+# headscale's own state), roles/box_restore (restore_apps=headscale:RESTORE) puts it
+# back on a rebuild before tailscale_enrol runs — same node, same tailnet address.
+# Without a restore the node re-enrols via an auth key (for a self-hosted Headscale: a
+# cached reusable pre-auth key). The earlier controller-side round trip of the file was
+# removed (docs/tailscale-identity-backup.md explains why).
 # =============================================================================
 
 - name: Check if Tailscale is already installed

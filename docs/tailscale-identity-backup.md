@@ -3,6 +3,12 @@
 **Status:** removed from the `tailscale` role on 2026-09-27. This file preserves the
 mechanism so it can be reintroduced verbatim when it is actually needed.
 
+**Since 2026-12-12 the identity is kept another way:** `roles/storagebox_backup` saves
+`tailscaled.state` (and headscale's own database + noise key) with every dump set on the
+Storage Box, and `roles/box_restore` (`restore_apps=headscale:RESTORE`) puts them back on a
+rebuild before `tailscale_enrol` runs — no controller-side copy, no automatic import of a
+possibly stale file (a live login always wins, the restore is an explicit switch).
+
 ## What it did
 
 A Tailscale node's identity (its private node key) lives in

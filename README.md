@@ -195,8 +195,10 @@ and to make selected services reachable **only** over the VPN.
   (`tailscale set --exit-node=<host>` or in the app) and the traffic leaves with the server's IP.
   Who may use it is the headscale **policy**: kept in headscale's database, so it can be edited in
   **Headplane**; `headscale_policy` in the repo is only the starting point (written when there is
-  none yet) — `headscale_policy_enforce: true` writes the repo version on every run. The live
-  policy is saved with every dump set on the Storage Box (`restore_apps=headscale:RESTORE`).
+  none yet) — `headscale_policy_enforce: true` writes the repo version on every run. The whole
+  VPN state (headscale's database and noise key, this node's `tailscaled.state`) is saved with
+  every dump set on the Storage Box; `restore_apps=headscale:RESTORE` puts it back on a rebuild,
+  so no device has to log in again.
   IPv4 only (IPv6 forwarding stays off).
 - **Tailnet forward guard** (roles/hardening, always on): tailscaled's own `ts-forward` chain
   accepts every forwarded packet from `tailscale0` before docker/UFW see it — a mangle rule lets
@@ -345,6 +347,7 @@ ansible-playbook playbooks/server-all.yml --limit <host> \
 | immich | old folder renamed aside, starts empty | originals used where they are; database + thumbnails from the dump set; photos newer than the dump imported again |
 | nextcloud | old data folder renamed aside, installs empty | database + data (set aside for the installer, which needs an empty folder, and put back), instanceid / secret / passwordsalt, file scan |
 | authentik | installs new (blueprints) | database; blueprints + `authentik_bootstrap` re-apply the host's URLs, providers, passwords |
+| headscale | empty tailnet, every device logs in again | the VPN state back before headscale and this node start: headscale's database + noise key (where this host is the `vpn_controller`) and this node's `tailscaled.state` — same control server, same node, nobody logs in again; an older set with only the policy: the policy alone |
 
 - An app not listed is left alone; write the list without spaces (`-e` splits on them).
 - **Nothing on the box is deleted or overwritten** — old folders are renamed aside

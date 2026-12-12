@@ -218,14 +218,19 @@
         mode: "0644"
       when: "'nextcloud' in _br_restore"
 
-    # ---- headscale: its ACL policy (Headplane edits) — users are declarative, devices log in again
-    - name: Headscale — the policy from the dump set
+    # ---- headscale: the whole state went back in the prepare phase (before the stack started;
+    # the policy is inside the database). An older set without it: the policy alone — users are
+    # declarative, devices log in again.
+    - name: Headscale — the policy from the dump set (older set without the sqlite state)
       ansible.builtin.shell: >-
         docker exec -i headscale headscale policy set -f /dev/stdin
         < {{ box_restore_work_dir }}/{{ _br_set }}/headscale-policy.json
       args: { executable: /bin/bash }
       changed_when: true
-      when: "'headscale' in _br_restore"
+      when:
+        - "'headscale' in _br_restore"
+        - not (_br_hs_restored | default(false) | bool)
+        - vpn_is_controller | default(true) | bool
 
     - name: Headscale — restored once on this host
       ansible.builtin.copy:
