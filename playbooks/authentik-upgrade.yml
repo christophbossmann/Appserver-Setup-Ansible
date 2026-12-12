@@ -1,18 +1,30 @@
 ---
-# Authentik upgrade with automatic PITR rollback on failure.
+# Authentik upgrade with automatic rollback on failure.
 #
 #   ansible-playbook playbooks/authentik-upgrade.yml --limit <host> \
 #     -e authentik_upgrade_version=2026.8.3 \
 #     -e upgrade_confirm=YES \
-#     [-e upgrade_keep_old=false]   # drop the pre-rollback data dir if a rollback happens
 #     [-e force_rollback=true]      # DRILL: upgrade, then roll back on purpose
+#     [-e upgrade_no_rollback=true] # DEBUG: on failure leave everything as it is (authentik stays
+#                                   # as the failed upgrade left it); the way back is recorded for
+#                                   # 72 h — upgrade-rollback.yml -e rollback_service=authentik, or the portal
 #
-# Authentik has its OWN postgres instance (`authentik`, container authentik-postgres), so —
-# unlike immich/nextcloud on the shared business instance — nothing else has to be frozen
-# and a rollback touches only Authentik. Sequence: stop server + worker + LDAP outpost
-# (write-freeze), take the PITR anchor, start the new image (the server runs its own
-# migrations), verify. On ANY failure: PITR the instance back to the anchor and redeploy the
-# old image.
+# Authentik has its OWN postgres instance (`authentik`, container authentik-postgres) on its
+# own volume (/srv/authentik: database, media, certs), so — unlike immich/nextcloud on the
+# shared business instance — nothing else has to be frozen and a rollback touches only
+# Authentik. Order of events, and what a failure at each point means:
+#   1. The new images are PULLED first. Fails the registry, nothing has happened yet.
+#   2. Server, worker and LDAP outpost are stopped (write-freeze), the anchor is taken: a
+#      restore point in the database, a WAL switch, a CHECKPOINT, then a btrfs snapshot of the
+#      authentik volume (tasks/rollback_prepare.yml).
+#   3. The new image is started (_upgrade_touched) and runs its migrations. From here on a
+#      failure rolls back: the volume goes back to its anchor snapshot
+#      (tasks/db_snapshot_rollback.yml — a rename + clone, nothing rewritten; PITR to the
+#      restore point only where the host has no snapshot of it) and the old images are
+#      redeployed. A failure BEFORE this point changes nothing: the stopped containers are
+#      simply started again.
+#   4. If the rollback itself failed (_rollback_failed), authentik is left STOPPED on the data
+#      the failed upgrade left behind, and the output says so.
 #
 # While this runs NOBODY can log in through SSO (a few minutes), and sessions that already
 # exist in the apps keep working. If Authentik is the thing protecting the on-host upgrade
@@ -24,18 +36,19 @@
 - import_playbook: preflight-ssh-agent.yml
   when: not (upgrade_local_run | default(false) | bool)
 
-- name: Authentik upgrade (PITR auto-rollback)
+- name: Authentik upgrade (snapshot auto-rollback)
   hosts: all
   become: true
   vars:
     upgrade_confirm: ""
     authentik_upgrade_version: ""
-    upgrade_keep_old: true          # keep the pre-rollback data dir by default (safety)
     force_rollback: false           # DRILL: roll back at the end even on success
+    upgrade_no_rollback: false      # DEBUG: on failure leave the failed state, record the way back
     upgrade_health_retries: 60      # readiness poll attempts (x5s); lower for drills
     _akpg: authentik-postgres
     _ak_containers: [authentik-server, authentik-worker, authentik-ldap]
     _ak_api: "http://127.0.0.1:{{ authentik_http_port }}"
+    _psql: ["docker", "exec", "authentik-postgres", "psql", "-U", "authentik", "-v", "ON_ERROR_STOP=1", "-XAt"]
   tasks:
     - name: Safety guard
       ansible.builtin.assert:
@@ -55,44 +68,69 @@
     - name: Record the current version for rollback
       ansible.builtin.set_fact:
         _rollback_version: "{{ authentik_version }}"
+        _upgrade_touched: false
 
-    # ---- QUIESCE ----------------------------------------------------------------------
+    # ---- 1. THE NEW IMAGES FIRST — a registry failure here changes nothing ---------------
+    - name: Load the upgrade catalog (the images authentik runs)
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/vars/upgrade_catalog.yml"
+        name: _cat
+
+    - name: Pull the new images (before anything is stopped or changed)
+      ansible.builtin.command:
+        argv: [docker, pull, -q, "{{ item }}:{{ authentik_upgrade_version }}"]
+      loop: "{{ _cat.upgrade_catalog.authentik.images }}"
+      register: _pull
+      until: _pull.rc == 0
+      retries: 3
+      delay: 30
+      changed_when: true
+
+    # ---- 2. QUIESCE + ANCHOR -------------------------------------------------------------
     - name: Stop server, worker and LDAP outpost (no writes while the anchor is taken)
       ansible.builtin.command: "docker stop {{ _ak_containers | join(' ') }}"
       changed_when: true
 
-    # ---- PITR ANCHOR ------------------------------------------------------------------
-    - name: Capture the PITR anchor time (UTC, from the authentik instance itself)
+    - name: Capture the anchor time (UTC, from the authentik instance itself)
       ansible.builtin.command:
-        argv: [docker, exec, "{{ _akpg }}", psql, -U, authentik, -tAc,
-               "select to_char(now() at time zone 'utc','YYYY-MM-DD HH24:MI:SS')"]
+        argv: "{{ _psql + ['-c', \"select to_char(now() at time zone 'utc','YYYY-MM-DD HH24:MI:SS')\"] }}"
       register: _anchor
       changed_when: false
 
-    - name: Set the anchor fact (+00)
+    - name: Set the anchor facts (+00; the restore point name for the PITR fallback)
       ansible.builtin.set_fact:
         _pitr_target: "{{ _anchor.stdout | trim }}+00"
+        _pitr_restore_point: "upgrade-authentik-{{ _anchor.stdout | trim | regex_replace('[^0-9]', '') }}"
 
-    - name: Force a WAL switch (guarantee the anchor segment reaches the archive)
+    # A named restore point is always reachable by a recovery (a time can be missed when no
+    # commit follows it). The WAL switch gets it into the archive; the CHECKPOINT keeps the
+    # crash recovery after a snapshot rollback to seconds.
+    - name: Set the restore point, archive the segment, checkpoint
       ansible.builtin.command:
-        argv: [docker, exec, "{{ _akpg }}", psql, -U, authentik, -c, "select pg_switch_wal()"]
+        argv: "{{ _psql + ['-c', \"select pg_create_restore_point('\" ~ _pitr_restore_point ~ \"')\", '-c', 'select pg_switch_wal()', '-c', 'checkpoint'] }}"
       changed_when: false
 
-    # Late rollback: snapshots of the data volumes at this very moment (tasks/rollback_prepare.yml).
-    - name: Snapshot the data volumes for a later rollback
+    # The snapshot the rollback works with (the authentik volume), taken at this very moment
+    # (tasks/rollback_prepare.yml -> _rb_snapshots).
+    - name: Snapshot the volume for the rollback
       ansible.builtin.include_tasks: tasks/rollback_prepare.yml
       vars:
         rb_service: authentik
 
-    # ---- UPGRADE (block) with automatic PITR ROLLBACK (rescue) -------------------------
+    # ---- 3. UPGRADE (block) with automatic ROLLBACK (rescue) -----------------------------
     - name: Upgrade
       block:
+        - name: From here on a failure rolls back
+          ansible.builtin.set_fact:
+            _upgrade_touched: true
+
         - name: Redeploy authentik with the new image (the server runs its migrations)
           ansible.builtin.include_role:
             name: compose_stack
           vars:
             stack: authentik
             authentik_version: "{{ authentik_upgrade_version }}"
+            compose_stack_pull: false     # pulled above
 
         - name: Wait until authentik is ready (migrations done, server up)
           ansible.builtin.uri:
@@ -176,20 +214,79 @@
 
         - name: Drill complete
           ansible.builtin.debug:
-            msg: "force_rollback drill complete — authentik rolled back to {{ _rollback_version }} (instance restored to {{ _pitr_target }})."
+            msg: "force_rollback drill complete — authentik rolled back to {{ _rollback_version }} (volume back at the anchor {{ _pitr_target }})."
           when: force_rollback | default(false) | bool
 
       rescue:
-        - name: Upgrade FAILED — starting PITR rollback
+        - name: Upgrade FAILED before anything changed — starting the stopped containers again
+          ansible.builtin.command: "docker start {{ _ak_containers | join(' ') }}"
+          changed_when: true
+          failed_when: false
+          when: not (_upgrade_touched | bool)
+
+        # -e upgrade_no_rollback=true: the failed state is left for inspection (the containers
+        # stay as the failed upgrade left them — nothing is started or stopped). The way back is
+        # recorded like after a kept upgrade, so upgrade-rollback.yml or the portal's "roll back"
+        # link does it within 72 h.
+        - name: Upgrade FAILED — left as it is for debugging (upgrade_no_rollback)
+          ansible.builtin.set_fact:
+            _left_as_is: true
+          when: _upgrade_touched | bool and (upgrade_no_rollback | bool)
+
+        - name: Record the way back (upgrade_no_rollback)
+          ansible.builtin.include_tasks: tasks/rollback_record.yml
+          vars:
+            rb_service: authentik
+            rb_from: "{{ _rollback_version }}"
+            rb_to: "{{ authentik_upgrade_version }}"
+            rb_var: authentik_version
+            rb_file: authentik.yml
+            rb_anchor: "{{ _pitr_target }}"
+            rb_pitr: authentik
+            rb_snapshots: "{{ _rb_snapshots | default({}) }}"
+          when: _left_as_is | default(false) | bool
+
+        - name: Upgrade FAILED — rolling back
           ansible.builtin.debug:
-            msg: "Authentik upgrade failed. Rolling its instance back to {{ _pitr_target }} and redeploying {{ _rollback_version }}."
+            msg: "Authentik upgrade failed. Volume back to its anchor snapshot ({{ _pitr_target }}), redeploying {{ _rollback_version }}."
+          when: _upgrade_touched | bool and not (upgrade_no_rollback | bool)
 
         - name: Roll back (shared steps — same as the force_rollback drill)
           ansible.builtin.include_tasks: tasks/authentik_rollback.yml
+          when: _upgrade_touched | bool and not (upgrade_no_rollback | bool)
 
-        - name: Roll-back complete — fail the play so the outcome is unmistakable
+        - name: Fail the play so the outcome is unmistakable
           ansible.builtin.fail:
             msg: >-
-              Authentik upgrade to {{ authentik_upgrade_version }} FAILED and was rolled back
-              to {{ _rollback_version }} (instance restored to {{ _pitr_target }}).
+              {% if not (_upgrade_touched | bool) %}
+              Authentik upgrade to {{ authentik_upgrade_version }} FAILED before anything changed — nothing rolled back,
+              authentik {{ _rollback_version }} started again.
+              {% elif _left_as_is | default(false) | bool %}
+              Authentik upgrade to {{ authentik_upgrade_version }} FAILED and was LEFT AS IT IS (upgrade_no_rollback):
+              the containers and the volume are as the failed upgrade left them, SSO may be down.
+              Way back (72 h): ansible-playbook playbooks/upgrade-rollback.yml -e rollback_service=authentik
+              -e upgrade_confirm=YES, or the portal's "roll back" link.
+              {% else %}
+              Authentik upgrade to {{ authentik_upgrade_version }} FAILED and was rolled back to
+              {{ _rollback_version }} (volume back at the anchor {{ _pitr_target }}).
+              {% endif %}
               Investigate before retrying.
+
+      always:
+        - name: AUTHENTIK LEFT STOPPED
+          ansible.builtin.debug:
+            msg: >-
+              The rollback failed (see above): authentik stays stopped on the data the failed
+              upgrade left behind. Decide on the database first (postgres-pitr-restore.yml to
+              the anchor {{ _pitr_target }}, or snapshot -c authentik rollback <N>), then start it
+              (cd /opt/authentik && docker compose up -d).
+          when: _rollback_failed | default(false) | bool
+
+        - name: AUTHENTIK LEFT AS IT IS
+          ansible.builtin.debug:
+            msg: >-
+              upgrade_no_rollback: authentik stays as the failed upgrade to
+              {{ authentik_upgrade_version }} left it (check: docker ps --filter name=authentik;
+              docker logs authentik-server). Way back within 72 h: upgrade-rollback.yml
+              -e rollback_service=authentik, or the portal's "roll back" link.
+          when: _left_as_is | default(false) | bool

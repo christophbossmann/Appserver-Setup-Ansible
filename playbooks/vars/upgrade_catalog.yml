@@ -17,11 +17,15 @@
 #   file       group_vars/all/<file> of the PRIVATE config the version is persisted to
 #   targets    update targets that may be started on the host (same-major | next-major |
 #              latest); default: all. Restrict it where a bigger step needs manual work.
-#   snapshots  snapper configs of the data volumes to snapshot at the upgrade's anchor, so a
-#              LATE rollback (upgrade-rollback.yml) takes the files back to the same moment
-#              as the database — for apps whose files and database must match
-#   pitr       postgres PITR instance behind the app (on-host upgrades refuse to start without
-#              a recent base backup + a live WAL archive of it)
+#   snapshots  snapper configs of the volumes to snapshot at the upgrade's anchor. The one
+#              holding the database's data dir is what a rollback (automatic on failure, or
+#              late via upgrade-rollback.yml) puts back — tasks/db_snapshot_rollback.yml; the
+#              apps' data volumes go back with it in a late rollback, so files and database
+#              match again
+#   pitr       postgres PITR instance behind the app: the fallback when the host has no
+#              snapshot of its volume (restore point set at the anchor), and the WAL archive
+#              that is rotated after a snapshot rollback (on-host upgrades refuse to start
+#              without a recent base backup + a live WAL archive of it)
 #   --- only for playbook: stack-upgrade.yml ---
 #   stack      compose_stack name to redeploy            } exactly one of the two
 #   role       role to re-run (monitoring)               }
@@ -53,7 +57,7 @@ upgrade_catalog:
     var: immich_version
     file: immich.yml
     pitr: postgres-business
-    snapshots: [immich_data, nextcloud_data]   # both apps: the instance is rolled back as a whole
+    snapshots: [business_db, immich_data, nextcloud_data]   # the shared instance + both apps' files: rolled back as a whole
   nextcloud:
     playbook: nextcloud-upgrade.yml
     arg: nextcloud_upgrade_version
@@ -61,7 +65,7 @@ upgrade_catalog:
     var: nextcloud_version
     file: nextcloud.yml
     pitr: postgres-business
-    snapshots: [immich_data, nextcloud_data]   # both apps: the instance is rolled back as a whole
+    snapshots: [business_db, immich_data, nextcloud_data]   # the shared instance + both apps' files: rolled back as a whole
   authentik:
     playbook: authentik-upgrade.yml
     arg: authentik_upgrade_version
@@ -69,6 +73,7 @@ upgrade_catalog:
     var: authentik_version
     file: authentik.yml
     pitr: authentik
+    snapshots: [authentik]                     # database, media and certs on one volume: rolled back as a whole
   # The shared database IMAGE of immich + nextcloud (Postgres minor release, OS packages,
   # VectorChord/pgvector). Same Postgres major only — 16 -> 17 needs a dump/restore.
   postgres_business:
@@ -79,7 +84,7 @@ upgrade_catalog:
     value: "ghcr.io/immich-app/postgres:{v}"
     file: postgres.yml
     pitr: postgres-business
-    snapshots: [immich_data, nextcloud_data]   # both apps: the instance is rolled back as a whole
+    snapshots: [business_db, immich_data, nextcloud_data]   # the shared instance + both apps' files: rolled back as a whole
     targets: [same-major]
 
   # --- no database of their own: the generic playbook (new image -> verify -> old image) ---

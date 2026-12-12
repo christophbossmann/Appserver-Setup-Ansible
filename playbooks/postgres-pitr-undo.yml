@@ -1,0 +1,141 @@
+---
+# Undo a PITR restore that did NOT reach its target: put the pre-restore data dir back.
+#
+# tasks/pitr_restore.yml moves the running cluster's data dir to <data dir>-pre-pitr-<stamp>
+# and builds a new one from base backup + WAL. When recovery cannot reach the target
+# (PostgreSQL: "recovery ended before configured recovery target was reached" — e.g. the
+# target lies after the last commit in the WAL), the container restarts forever and the
+# play aborts WITHOUT deleting the old dir. That old dir is the cluster exactly as it was
+# when the restore began (cleanly shut down) — the state the apps had. This playbook stops
+# the container, moves the failed restore aside (<data dir>-failed-pitr-<stamp>, kept for
+# inspection — delete it yourself), puts the pre-restore dir back and starts the instance.
+#
+#   ansible-playbook playbooks/postgres-pitr-undo.yml --limit <host> \
+#     -e pitr_instance=postgres-business \
+#     -e pitr_undo_confirm=YES \
+#     [-e pitr_pre_dir=/srv/business/db/data-pre-pitr-20261210-160022]  # else: newest *-pre-pitr-*
+#
+# Refuses when there is no pre-restore dir, when the current data dir is NOT stuck in
+# archive recovery (then the restore reached its target — nothing to undo) or when the old
+# dir is not a cleanly shut-down (or crashed) cluster. Apps that were put into maintenance
+# mode for the upgrade stay there — lift it yourself afterwards (immich-admin / occ).
+# Controller preflight: fail fast if the SSH key needs a passphrase but isn't in an agent.
+- import_playbook: preflight-ssh-agent.yml
+
+- name: PostgreSQL PITR undo (put the pre-restore data dir back)
+  hosts: servers
+  become: true
+  tasks:
+    - name: Safety guard
+      ansible.builtin.assert:
+        that:
+          - pitr_undo_confirm | default('') == 'YES'
+          - (pitr_instance | default('')) | length > 0
+          - postgres_pitr_instances | selectattr('name', 'equalto', pitr_instance | default('')) | list | length == 1
+        fail_msg: >-
+          Need -e pitr_instance=<{{ postgres_pitr_instances | map(attribute='name') | join('|') }}>
+          -e pitr_undo_confirm=YES
+
+    - name: Resolve the instance
+      ansible.builtin.set_fact:
+        _inst: "{{ postgres_pitr_instances | selectattr('name', 'equalto', pitr_instance) | first }}"
+
+    - name: Inspect the container for its data dir and image
+      ansible.builtin.command: "docker inspect {{ _inst.container }}"
+      register: _insp
+      changed_when: false
+
+    - name: Resolve data dir + image
+      ansible.builtin.set_fact:
+        _datadir: "{{ (_insp.stdout | from_json)[0].Mounts | selectattr('Destination', 'equalto', '/var/lib/postgresql/data') | map(attribute='Source') | first }}"
+        _image: "{{ (_insp.stdout | from_json)[0].Config.Image }}"
+
+    - name: Find the pre-restore data dir (newest *-pre-pitr-* unless pitr_pre_dir given)
+      ansible.builtin.shell: |
+        set -e
+        if [ -n "{{ pitr_pre_dir | default('') }}" ]; then echo "{{ pitr_pre_dir | default('') }}"; exit 0; fi
+        ls -1d "{{ _datadir }}"-pre-pitr-* 2>/dev/null | sort | tail -1
+      register: _pre
+      changed_when: false
+
+    - name: Stop when there is nothing to put back
+      ansible.builtin.assert:
+        that: (_pre.stdout | trim) | length > 0
+        fail_msg: "no {{ _datadir }}-pre-pitr-* dir found — nothing to put back"
+
+    # pg_controldata from the instance's own image, read-only mounts: nothing is changed.
+    - name: Read the cluster state of both dirs (pg_controldata)
+      ansible.builtin.command:
+        argv: [docker, run, --rm, --entrypoint, pg_controldata, -v, "{{ item }}:/d:ro", "{{ _image }}", /d]
+      loop:
+        - "{{ _datadir }}"
+        - "{{ _pre.stdout | trim }}"
+      register: _ctl
+      changed_when: false
+
+    - name: Extract the states
+      ansible.builtin.set_fact:
+        _cur_state: "{{ _ctl.results[0].stdout | regex_search('Database cluster state:\\s+(.*)', '\\1') | first | trim }}"
+        _pre_state: "{{ _ctl.results[1].stdout | regex_search('Database cluster state:\\s+(.*)', '\\1') | first | trim }}"
+        _pre_ckpt: "{{ _ctl.results[1].stdout | regex_search('Time of latest checkpoint:\\s+(.*)', '\\1') | first | trim }}"
+
+    - name: Only undo a restore that is stuck
+      ansible.builtin.assert:
+        that:
+          - _cur_state == 'in archive recovery'
+          - _pre_state in ['shut down', 'in production']
+        fail_msg: >-
+          Refusing: current data dir is "{{ _cur_state }}" (expected "in archive recovery" — a
+          restore that reached its target is not undone this way; use postgres-pitr-restore.yml
+          for another attempt), pre-restore dir is "{{ _pre_state }}" (expected "shut down",
+          or "in production" for a crashed cluster).
+
+    - name: Plan
+      ansible.builtin.debug:
+        msg: >-
+          {{ _inst.container }}: data dir {{ _datadir }} ({{ _cur_state }}) is moved to
+          {{ _datadir }}-failed-pitr-<stamp>; {{ _pre.stdout | trim }} ({{ _pre_state }}, last
+          checkpoint {{ _pre_ckpt }}) becomes the data dir again.
+
+    - name: Stop the container
+      ansible.builtin.command: "docker stop {{ _inst.container }}"
+      changed_when: true
+
+    - name: Swap the directories
+      ansible.builtin.shell: |
+        set -e
+        FAILED="{{ _datadir }}-failed-pitr-$(date +%Y%m%d-%H%M%S)"
+        mv "{{ _datadir }}" "$FAILED"
+        mv "{{ _pre.stdout | trim }}" "{{ _datadir }}"
+        echo "$FAILED"
+      register: _swap
+      changed_when: true
+
+    - name: Start the container
+      ansible.builtin.command: "docker start {{ _inst.container }}"
+      changed_when: true
+
+    - name: Wait for the instance to accept connections
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ _inst.container }}", pg_isready, -U, "{{ _inst.user }}"]
+      register: _ready
+      until: _ready.rc == 0
+      retries: 24
+      delay: 5
+      changed_when: false
+
+    - name: Verify it runs normally (not in recovery) and show where it stands
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ _inst.container }}", psql, -U, "{{ _inst.user }}", -tAc,
+               "select pg_is_in_recovery(), timeline_id, pg_current_wal_lsn() from pg_control_checkpoint()"]
+      register: _state
+      changed_when: false
+      failed_when: not (_state.stdout | trim) is match('^f\\|')
+
+    - name: Undo done
+      ansible.builtin.debug:
+        msg: >-
+          {{ _inst.container }} is back on its pre-restore data dir
+          (in_recovery|timeline|lsn: {{ _state.stdout | trim }}). The failed restore is kept at
+          {{ _swap.stdout | trim }} — delete it when you no longer need it. Lift the apps'
+          maintenance mode if the upgrade left it on.

@@ -38,7 +38,11 @@ forward-auth, admins only (so the SSO's MFA applies).
   a link to its log; first row: the server itself (pending packages, reboot required?).
 - **Confirm page** per upgrade: findings now → in the new version (as scanned), what
   happens on failure, and the result of the pre-checks. After the click it follows the run
-  and its Ansible log live.
+  and its Ansible log live. For the database-backed upgrades (immich, nextcloud, authentik,
+  postgres_business) a checkbox **"Debug: no automatic rollback"** passes
+  `-e upgrade_no_rollback=true` to the playbook: a failed upgrade is then left as it is for
+  inspection, the apps stay in maintenance mode, and the overview offers the roll back for
+  72 h like after a kept upgrade (see playbooks/README.md, "Shared options").
 - The version cells of the "Update overview per image" table in Grafana link here.
 
 It is not a web application: `webhook` runs `app-upgrade` once per request and returns its
@@ -108,9 +112,12 @@ running · less than 10 % free disk · for database-backed services no recent ba
 a stalled WAL archive (the rollback would not be safe) · Docker Hub's anonymous pull limit
 used up (the new image could not be downloaded).
 
-Not offered on the host: services whose roles need the controller's caches (headscale,
-headplane) and update kinds a catalog entry excludes via `targets` (e.g. a Postgres major
-change).
+Not offered on the host: services whose roles need the controller's caches (headplane: its
+config reads the controller-cached headscale API key) and update kinds a catalog entry
+excludes via `targets` (e.g. a Postgres major change). Headscale IS offered (a plain compose
+redeploy with a copy of its sqlite state) — the control server must never lag behind the
+auto-updating clients, and once the admin's own Tailscale client is too new for it, this
+VPN-only page is out of reach (stacks/headscale/README.md).
 
 ## Security model
 
@@ -151,5 +158,5 @@ version the repo still has.
 app-upgrade status                              # last results + what is running (JSON)
 journalctl -t app-upgrade --since today         # the runs' Ansible output
 systemctl list-units 'app-upgrade@*' --all      # the run units
-app-upgrade request <service> <version>         # what the page's button does
+app-upgrade request <service> <version> [no_rollback]   # what the page's button does
 ```

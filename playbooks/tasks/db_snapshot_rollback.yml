@@ -1,0 +1,158 @@
+---
+# Roll ONE postgres instance back to a btrfs snapshot of its data volume. Used by the upgrade
+# playbooks' automatic rollback (tasks/<svc>_rollback.yml) and by the late rollback
+# (upgrade-rollback.yml). The snapshot was taken at the upgrade's anchor (rollback_prepare.yml)
+# while the instance was running — crash-consistent, so postgres starts with a short crash
+# recovery from its own pg_wal (a CHECKPOINT right before the snapshot keeps that to seconds).
+#
+# Nothing is copied or rewritten: the current subvolume is renamed and a writable clone of the
+# snapshot takes its place (the host's `snapshot rollback`, via volume_snapshot_rollback.yml).
+# That is why this replaced PITR as the upgrade rollback — PITR rebuilds the whole data dir
+# from a base backup (every byte written again) and a time target can be missed. PITR stays
+# the tool for an arbitrary point in time (postgres-pitr-restore.yml).
+#
+# Afterwards the instance must come up and leave recovery. Then the WAL archive is rotated
+# and a fresh base backup taken (pg-pitr-backup --after-rollback: the archive still holds the
+# discarded future under the same segment names — archiving would stall otherwise), and the
+# renamed old subvolume is DELETED: it holds the state the failed upgrade left behind, nothing
+# to keep (the data volumes of the apps are not touched here; their own rollback keeps theirs).
+#
+# If the instance does NOT come up on the clone, the old subvolume is put back, the clone is
+# deleted, the instance started again and the play FAILS with _rollback_failed set — the
+# calling upgrade playbook then leaves the apps in maintenance mode (half-migrated database:
+# safety before availability) and says so.
+#
+# Expects: dsr_instance (name from postgres_pitr_instances), dsr_config (snapper config of the
+#          volume holding its data dir), dsr_number (snapshot #, from rollback_prepare.yml).
+# Sets:    _rollback_failed = true when the instance did not come up on the snapshot.
+- name: Resolve the instance ({{ dsr_instance }})
+  ansible.builtin.set_fact:
+    _dsr: "{{ postgres_pitr_instances | selectattr('name', 'equalto', dsr_instance) | first }}"
+
+- name: Plan
+  ansible.builtin.debug:
+    msg: >-
+      {{ _dsr.container }}: volume {{ dsr_config }} back to snapshot #{{ dsr_number }} (rename +
+      clone, nothing copied). The instance is stopped for the swap and started on the clone.
+
+# Stops every container binding the volume (the instance itself), swaps the subvolume with the
+# host's `snapshot rollback <N> -y`: current -> <sv>_rollback_backup_<stamp>, clone of #N -> <sv>.
+- name: Swap the data volume
+  ansible.builtin.include_tasks: volume_snapshot_rollback.yml
+  vars:
+    vsr_config: "{{ dsr_config }}"
+    vsr_number: "{{ dsr_number }}"
+
+- name: Remember what the swap left behind
+  ansible.builtin.set_fact:
+    _dsr_mp: "{{ _vsr_mp.stdout | trim }}"
+    _dsr_backup: "{{ _vsr_out.stdout | regex_search('kept as (\\S+)', '\\1') | first | default('') | regex_replace('\\.$', '') }}"
+
+- name: The swap must have left the old subvolume behind (it is the safety net below)
+  ansible.builtin.assert:
+    that: _dsr_backup | length > 0
+    fail_msg: "snapshot rollback did not report the renamed old subvolume: {{ _vsr_out.stdout }}"
+
+- name: Start the instance on the snapshot and verify it
+  block:
+    - name: Start {{ _dsr.container }}
+      ansible.builtin.command: "docker start {{ _dsr.container }}"
+      changed_when: true
+
+    - name: Wait for the instance to accept connections (crash recovery from pg_wal)
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ _dsr.container }}", pg_isready, -U, "{{ _dsr.user }}"]
+      register: _dsr_ready
+      until: _dsr_ready.rc == 0
+      retries: 36
+      delay: 5
+      changed_when: false
+
+    - name: Verify it runs normally (not in recovery)
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ _dsr.container }}", psql, -U, "{{ _dsr.user }}", -tAc, "select pg_is_in_recovery()"]
+      register: _dsr_rec
+      changed_when: false
+      failed_when: (_dsr_rec.stdout | trim) != 'f'
+
+    # The archive holds WAL of the discarded future under the SAME names as the ones postgres
+    # writes again now: rotate it aside + fresh base backup, or archiving (and PITR) stalls.
+    - name: Rotate the WAL archive and take a fresh base backup (the snapshot is the new history)
+      ansible.builtin.command: "/usr/local/bin/pg-pitr-backup --after-rollback {{ _dsr.name }}"
+      register: _dsr_arch
+      changed_when: true
+
+    # The old subvolume shares every unchanged block with the snapshot — deleting it frees only
+    # the delta of the failed upgrade. Mounted via the filesystem root (subvolid=5), as the
+    # helper does.
+    - name: Delete the renamed old subvolume ({{ _dsr_backup }}) — nothing worth keeping in it
+      ansible.builtin.shell: |
+        set -e
+        dev=$(findmnt -no SOURCE "{{ _dsr_mp }}" | sed 's/\[.*//')
+        t=$(mktemp -d)
+        mount -o subvolid=5 "$dev" "$t"
+        btrfs subvolume delete "$t/{{ _dsr_backup }}" >/dev/null
+        umount "$t"; rmdir "$t"
+        echo "deleted {{ _dsr_backup }}"
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Rolled back
+      ansible.builtin.debug:
+        msg: >-
+          {{ _dsr.container }} runs on snapshot #{{ dsr_number }} of {{ dsr_config }}; WAL archive
+          rotated, fresh base backup taken; {{ _dsr_backup }} deleted.
+
+  rescue:
+    - name: The instance did not come up on the snapshot — putting the old subvolume back
+      ansible.builtin.set_fact:
+        _rollback_failed: true
+
+    # Same swap in reverse (the helper has no undo): unmount, rename the clone away, the old
+    # subvolume back under its name, delete the clone, mount again, start the instance.
+    - name: Put {{ _dsr_backup }} back as the data volume and delete the clone
+      ansible.builtin.shell: |
+        set -e
+        mp="{{ _dsr_mp }}"
+        docker stop {{ _dsr.container }} >/dev/null 2>&1 || true
+        dev=$(findmnt -no SOURCE "$mp" | sed 's/\[.*//')
+        sv=$(findmnt -no OPTIONS "$mp" | tr ',' '\n' | grep '^subvol=' | head -1 | sed 's|^subvol=/||')
+        [ -n "$dev" ] && [ -n "$sv" ]
+        umount "$mp/.snapshots" 2>/dev/null || true
+        umount "$mp"
+        t=$(mktemp -d)
+        mount -o subvolid=5 "$dev" "$t"
+        failed="${sv}_failed_rollback_$(date +%F_%H-%M)"
+        mv "$t/$sv" "$t/$failed"
+        mv "$t/{{ _dsr_backup }}" "$t/$sv"
+        btrfs subvolume delete "$t/$failed" >/dev/null || echo "WARNING: could not delete $failed"
+        umount "$t"; rmdir "$t"
+        mount "$mp"; mount "$mp/.snapshots" 2>/dev/null || true
+        docker start {{ _dsr.container }} >/dev/null
+        echo "old subvolume back as $sv, clone $failed deleted"
+      args:
+        executable: /bin/bash
+      register: _dsr_undo
+      changed_when: true
+      failed_when: false
+
+    - name: Wait for the instance on its old data (best effort)
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ _dsr.container }}", pg_isready, -U, "{{ _dsr.user }}"]
+      register: _dsr_ready2
+      until: _dsr_ready2.rc == 0
+      retries: 24
+      delay: 5
+      changed_when: false
+      failed_when: false
+
+    - name: Rollback FAILED
+      ansible.builtin.fail:
+        msg: >-
+          {{ _dsr.container }} did not come up on snapshot #{{ dsr_number }} of {{ dsr_config }}
+          ({{ _dsr_ready.stderr | default('') | trim }} {{ _dsr_rec.stdout | default('') | trim }}).
+          {{ _dsr_undo.stdout | default('') | trim }} — the data is the state the failed upgrade left
+          behind ({{ 'instance up' if (_dsr_ready2.rc | default(1)) == 0 else 'INSTANCE DOWN' }}).
+          The apps stay in maintenance mode. Options: postgres-pitr-restore.yml to the anchor
+          (the WAL archive is intact), or the snapshot by hand: snapshot -c {{ dsr_config }} rollback {{ dsr_number }}.

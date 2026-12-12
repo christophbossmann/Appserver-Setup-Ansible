@@ -1,33 +1,49 @@
 ---
 # Roll the business instance + nextcloud back to the pre-upgrade anchor. Included by
 # nextcloud-upgrade.yml from BOTH the rescue (on failure) and the force_rollback drill
-# path (after a successful upgrade). Does NOT fail the play — the caller decides that.
-# Expects the play vars: _occ, _biz, _snap_dir, _pitr_target, _rollback_version, upgrade_keep_old.
-- name: Freeze nextcloud again (best effort) and stop it before the DB restore
+# path (after a successful upgrade). Does NOT fail the play on its own — the caller decides
+# that (a database rollback that fails does, see db_snapshot_rollback.yml).
+# Expects the play vars: _occ, _snap_dir, _pitr_target, _pitr_restore_point, _rollback_version,
+# _rb_snapshots.
+- name: Freeze nextcloud again (best effort) and stop it before the database goes back
   ansible.builtin.shell: "{{ _occ | join(' ') }} maintenance:mode --on || true; docker stop nextcloud nextcloud-cron || true"
   changed_when: true
 
-- name: PITR the business instance back to the pre-upgrade anchor
+- name: Roll the business instance back to the anchor snapshot
+  ansible.builtin.include_tasks: db_snapshot_rollback.yml
+  vars:
+    dsr_instance: postgres-business
+    dsr_config: business_db
+    dsr_number: "{{ _rb_snapshots.business_db }}"
+  when: _rb_snapshots.business_db is defined
+
+# No snapshot of the database volume (no snapper config business_db on this host): PITR to the
+# restore point set at the anchor instead.
+- name: Roll the business instance back by PITR (no anchor snapshot on this host)
   ansible.builtin.include_tasks: pitr_restore.yml
   vars:
     pitr_instance: postgres-business
     pitr_target_time: "{{ _pitr_target }}"
-    pitr_keep_old: "{{ upgrade_keep_old }}"
+    pitr_target_name: "{{ _pitr_restore_point | default('') }}"
+    pitr_keep_old: false
+  when: _rb_snapshots.business_db is not defined
 
 # The upgraded CODE sits in the persistent html dir; the old image will not start on it
 # ("downgrading is not supported"). Swap the pre-upgrade copy back in (code + config +
-# custom_apps as they were). Both containers that mount it are stopped at this point.
+# custom_apps as they were). Both containers that mount it are stopped at this point. The
+# failed upgrade's program dir is not kept — nothing in it is worth a second copy of nextcloud.
 - name: Check for the pre-upgrade copy of the program dir
   ansible.builtin.stat:
     path: "{{ nextcloud_html_dir }}.pre-upgrade"
   register: _nc_pre
 
-- name: Put the pre-upgrade program dir back
+- name: Put the pre-upgrade program dir back (the upgraded one is dropped)
   ansible.builtin.shell: |
     set -e
     rm -rf "{{ nextcloud_html_dir }}.rolled-back"
     mv "{{ nextcloud_html_dir }}" "{{ nextcloud_html_dir }}.rolled-back"
     mv "{{ nextcloud_html_dir }}.pre-upgrade" "{{ nextcloud_html_dir }}"
+    rm -rf "{{ nextcloud_html_dir }}.rolled-back"
   args:
     executable: /bin/bash
   changed_when: true
@@ -42,23 +58,17 @@
   changed_when: true
   when: not _nc_pre.stat.exists
 
-# The failed upgrade's program dir is kept for inspection like the pre-rollback DB dir
-# (upgrade_keep_old); the next upgrade attempt clears it.
-- name: Drop the rolled-back program dir
-  ansible.builtin.file:
-    path: "{{ nextcloud_html_dir }}.rolled-back"
-    state: absent
-  when: not (upgrade_keep_old | default(true) | bool)
-
 # NOTE: group_vars needs NO revert here — the upgrade playbook only persists the new
 # version AFTER a fully verified, kept upgrade, so on any rollback the file still holds
-# the pre-upgrade version. We just redeploy the old image via the var override below.
+# the pre-upgrade version. We just redeploy the old image via the var override below
+# (no pull: the image is local — a registry hiccup must not stop the rollback).
 - name: Redeploy nextcloud with the pre-upgrade image
   ansible.builtin.include_role:
     name: compose_stack
   vars:
     stack: nextcloud
     nextcloud_version: "{{ _rollback_version }}"
+    compose_stack_pull: false
 
 - name: Take nextcloud out of maintenance after rollback
   ansible.builtin.command:

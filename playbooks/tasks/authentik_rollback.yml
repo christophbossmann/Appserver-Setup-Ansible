@@ -1,28 +1,44 @@
 ---
 # Roll the authentik instance + images back to the pre-upgrade anchor. Included by
-# authentik-upgrade.yml from BOTH the rescue (on failure) and the force_rollback drill path.
-# Does NOT fail the play — the caller decides that. Expects play vars: _ak_containers,
-# _ak_api, _pitr_target, _rollback_version, upgrade_keep_old, upgrade_health_retries.
-- name: Stop server, worker and outpost (release the DB before the restore)
+# authentik-upgrade.yml from BOTH the rescue (on failure) and the force_rollback drill path,
+# and by upgrade-rollback.yml (late rollback). Does NOT fail the play on its own — the caller
+# decides that (a database rollback that fails does, see db_snapshot_rollback.yml).
+# The authentik volume (/srv/authentik: database, media, certs) goes back as a whole.
+# Expects play vars: _ak_containers, _ak_api, _pitr_target, _pitr_restore_point,
+# _rollback_version, _rb_snapshots, upgrade_health_retries.
+- name: Stop server, worker and outpost (release the volume before it goes back)
   ansible.builtin.command: "docker stop {{ _ak_containers | join(' ') }}"
   changed_when: true
   failed_when: false
 
-- name: PITR the authentik instance back to the pre-upgrade anchor
+- name: Roll the authentik volume back to the anchor snapshot
+  ansible.builtin.include_tasks: db_snapshot_rollback.yml
+  vars:
+    dsr_instance: authentik
+    dsr_config: authentik
+    dsr_number: "{{ _rb_snapshots.authentik }}"
+  when: _rb_snapshots.authentik is defined
+
+# No snapshot of the volume (no snapper config authentik on this host): PITR to the restore
+# point set at the anchor instead.
+- name: Roll the authentik instance back by PITR (no anchor snapshot on this host)
   ansible.builtin.include_tasks: pitr_restore.yml
   vars:
     pitr_instance: authentik
     pitr_target_time: "{{ _pitr_target }}"
-    pitr_keep_old: "{{ upgrade_keep_old }}"
+    pitr_target_name: "{{ _pitr_restore_point | default('') }}"
+    pitr_keep_old: false
+  when: _rb_snapshots.authentik is not defined
 
 # The private config needs NO revert — the version is only persisted after a verified, kept
-# upgrade. Redeploy the old image via the var override.
+# upgrade. Redeploy the old image via the var override (no pull: the image is local).
 - name: Redeploy authentik with the pre-upgrade image
   ansible.builtin.include_role:
     name: compose_stack
   vars:
     stack: authentik
     authentik_version: "{{ _rollback_version }}"
+    compose_stack_pull: false
 
 - name: Wait for the rolled-back authentik to be ready
   ansible.builtin.uri:
@@ -32,11 +48,4 @@
   until: (_akrb.status | default(0)) in [200, 204]
   retries: "{{ upgrade_health_retries | default(60) }}"
   delay: 5
-  failed_when: false
-
-# A PITR restore starts a new timeline: take a fresh base backup so later restores have a
-# clean anchor (the nightly run would do it anyway — this just closes the gap).
-- name: Fresh base backup after the restore
-  ansible.builtin.command: /usr/local/bin/pg-pitr-backup authentik
-  changed_when: true
   failed_when: false

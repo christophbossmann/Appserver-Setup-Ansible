@@ -17,8 +17,11 @@ local_upgrade_enabled: false
 local_upgrade_dir: /opt/ansible-local
 
 # Catalog services (playbooks/vars/upgrade_catalog.yml) that may be upgraded on the host.
-# Left out on purpose: headscale / headplane — their roles keep state in the CONTROLLER's
-# caches (pre-auth keys, API keys) that the host does not have; upgrade those from the laptop.
+# Left out on purpose: headplane — its config template reads the headplane API key from the
+# CONTROLLER's cache (compose_stack re-runs headscale_bootstrap for it), which the host does
+# not have; upgrade it from the laptop. headscale itself is only a compose redeploy (image +
+# config from group_vars) and IS offered: the VPN control server must never lag behind the
+# auto-updating clients (Tailscale 1.106 + headscale < 0.29.8 = no tunnel at all).
 local_upgrade_services:
   - snapshots              # the snapshot page: list / delete / keep / roll back (needs the `snapshot` helper)
   - host                   # server packages + Caddy build + reboot (playbooks/host-upgrade.yml)
@@ -35,6 +38,7 @@ local_upgrade_services:
   - cadvisor
   - dozzle
   - acme_dns               # sqlite state is copied before + put back on a rollback
+  - headscale              # VPN control server; sqlite state copied + put back on a rollback
 
 # Vault keys (regexes on the key NAME) that are NOT copied to the host: secrets this host has
 # no use for. Everything else the host already holds in its services' config files anyway.

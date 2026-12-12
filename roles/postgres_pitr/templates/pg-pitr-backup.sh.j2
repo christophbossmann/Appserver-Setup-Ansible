@@ -61,6 +61,15 @@ run_one() {
   docker exec "$cont" sh -c "find /archive/wal -type f -mtime +$WAL_RET -delete"
   # retention: rotated pre-rollback WAL dirs, same window
   docker exec "$cont" sh -c "find /archive -mindepth 1 -maxdepth 1 -type d -name 'wal-before-rollback-*' -mtime +$WAL_RET -exec rm -rf {} +"
+  # retention: data dirs a PITR restore set aside next to the instance's data dir on the host
+  # (<data dir>-pre-pitr-*, -failed-pitr-*; pitr_restore.yml / postgres-pitr-undo.yml normally
+  # remove them themselves — this is the safety net so none lingers)
+  local ddir; ddir=$(docker inspect "$cont" --format '{% raw %}{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Source}}{{end}}{{end}}{% endraw %}' 2>/dev/null)
+  if [ -n "$ddir" ] && [ -d "$(dirname "$ddir")" ]; then
+    find "$(dirname "$ddir")" -mindepth 1 -maxdepth 1 -type d \( -name "$(basename "$ddir")-pre-pitr-*" -o -name "$(basename "$ddir")-failed-pitr-*" \) -mtime +$RET -exec rm -rf {} +
+    local aside; aside=$(find "$(dirname "$ddir")" -mindepth 1 -maxdepth 1 -type d \( -name "$(basename "$ddir")-pre-pitr-*" -o -name "$(basename "$ddir")-failed-pitr-*" \) | wc -l)
+    [ "$aside" = 0 ] || echo "  NOTE: $aside data dir(s) set aside by a PITR restore next to $ddir — deleted after $RET days, or now by hand"
+  fi
   echo "  retained base: $(docker exec "$cont" sh -c 'ls -1 /archive/base | wc -l') backups, WAL: $(docker exec "$cont" sh -c 'ls -1 /archive/wal | wc -l') segs, pre-rollback dirs: $(docker exec "$cont" sh -c 'ls -1d /archive/wal-before-rollback-* 2>/dev/null | wc -l')"
 }
 

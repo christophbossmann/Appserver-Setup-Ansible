@@ -10,9 +10,11 @@
 #
 # Per kind of service:
 #   immich / nextcloud / postgres_business — they share the postgres-business instance, so it
-#     is rolled back AS A WHOLE (point-in-time recovery to the upgrade's anchor): BOTH apps
-#     lose their database changes since then. Their data volumes go back to the snapshots
-#     taken at that moment (tasks/rollback_prepare.yml), so files and database match again.
+#     is rolled back AS A WHOLE: its data volume goes back to the snapshot taken at the
+#     upgrade's anchor (tasks/db_snapshot_rollback.yml; PITR to the anchor only for a record
+#     from before snapshots of that volume existed). BOTH apps lose their database changes
+#     since then. Their data volumes go back to the snapshots taken at that moment
+#     (tasks/rollback_prepare.yml), so files and database match again.
 #     Immich originals live on the Storage Box (no snapshots there): the ones uploaded since
 #     are imported again afterwards (they get new database rows — albums / favourites /
 #     faces set since then are lost, the photos are not). Every OTHER service on that
@@ -40,7 +42,6 @@
   vars:
     upgrade_confirm: ""
     rollback_service: ""
-    upgrade_keep_old: false
     upgrade_health_retries: 60
     upgrade_settle_seconds: 20
     rollback_finish_only: false
@@ -149,16 +150,26 @@
             postgres_business_image: "{{ (_joint | selectattr('service', 'equalto', 'postgres_business') | first).from }}"
           when: "'postgres_business' in _set"
 
-        - name: Point-in-time recovery of the instance to the anchor
+        - name: The database volume back to the anchor snapshot
+          ansible.builtin.include_tasks: tasks/db_snapshot_rollback.yml
+          vars:
+            dsr_instance: postgres-business
+            dsr_config: business_db
+            dsr_number: "{{ _rb.snapshots.business_db }}"
+          when: _rb.snapshots.business_db is defined
+
+        # A record from before the database volume was snapshotted at the anchor: PITR.
+        - name: Point-in-time recovery of the instance to the anchor (no snapshot in the record)
           ansible.builtin.include_tasks: tasks/pitr_restore.yml
           vars:
             pitr_instance: postgres-business
             pitr_target_time: "{{ _rb.anchor }}"
             pitr_keep_old: false
+          when: _rb.snapshots.business_db is not defined
 
         - name: The data volumes back to the anchor
           ansible.builtin.include_tasks: tasks/volume_snapshot_rollback.yml
-          loop: "{{ _rb.snapshots | dict2items }}"
+          loop: "{{ _rb.snapshots | dict2items | rejectattr('key', 'equalto', 'business_db') | list }}"
           loop_control:
             loop_var: _vs
             label: "{{ _vs.key }} #{{ _vs.value }}"
@@ -272,6 +283,8 @@
         _ak_containers: [authentik-server, authentik-worker, authentik-ldap]
         _ak_api: "http://127.0.0.1:{{ authentik_http_port }}"
         _pitr_target: "{{ _rb.anchor }}"
+        _pitr_restore_point: ""
+        _rb_snapshots: "{{ _rb.snapshots | default({}) }}"
         _rollback_version: "{{ _rb.from }}"
 
     # ---- 2c. everything else: previous image (+ state copy) ---------------------------------------

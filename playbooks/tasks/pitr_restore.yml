@@ -1,13 +1,23 @@
 ---
-# Reusable PITR restore steps for ONE postgres instance (whole cluster -> target time).
-# Included by playbooks/postgres-pitr-restore.yml (manual, with a YES guard) AND by the
-# upgrade playbooks' rescue block (automatic rollback). The CALLER guarantees the inputs:
+# Reusable PITR restore steps for ONE postgres instance (whole cluster -> target). Included by
+# playbooks/postgres-pitr-restore.yml (manual, with a YES guard) and, as the FALLBACK, by the
+# upgrade rollbacks on a host without a snapshot of the database volume (the rollback itself
+# is tasks/db_snapshot_rollback.yml: a rename + clone, nothing rewritten — PITR rebuilds the
+# whole data dir from a base backup). The CALLER guarantees the inputs:
 #   pitr_instance      name from postgres_pitr_instances
-#   pitr_target_time   'YYYY-MM-DD HH:MM:SS+00'
+#   pitr_target_time   'YYYY-MM-DD HH:MM:SS+00' — the recovery target, and what picks the base backup
+#   pitr_target_name   optional: a restore point (pg_create_restore_point) to stop at INSTEAD of
+#                      the time. Always reached when its record is in the WAL — a time can be
+#                      missed (no commit at or after it -> "recovery ended before configured
+#                      recovery target was reached", 2026-12-10), a restore point cannot.
 #   pitr_keep_old      keep the pre-restore data dir (default: false -> delete once verified)
 #   pitr_base          specific base backup dir (default: newest taken before the target)
-# Requires become: true at play level. A NEW timeline starts after recovery — the caller
-# should take a fresh base backup afterwards (/usr/local/bin/pg-pitr-backup <name>).
+# Requires become: true at play level. A NEW timeline starts after recovery — a fresh base
+# backup is taken at the end.
+#
+# If recovery does not finish (target not reachable, archive gap), the pre-restore data dir is
+# put back automatically, the instance started on it again, the failed restore deleted and the
+# play fails — no instance left restarting, no directories left behind.
 - name: Resolve the instance
   ansible.builtin.set_fact:
     _inst: "{{ postgres_pitr_instances | selectattr('name', 'equalto', pitr_instance) | first }}"
@@ -36,8 +46,9 @@
   ansible.builtin.debug:
     msg: >-
       Restoring {{ _inst.container }} (data dir {{ _datadir }}) from base backup
-      {{ _base_pick.stdout | trim }} up to {{ pitr_target_time }}. Current data dir
-      will be moved to {{ _datadir }}-pre-pitr-*.
+      {{ _base_pick.stdout | trim }} up to
+      {{ ('restore point ' ~ pitr_target_name) if (pitr_target_name | default('')) | length > 0 else pitr_target_time }}.
+      Current data dir will be moved to {{ _datadir }}-pre-pitr-* meanwhile.
 
 - name: Stop the container
   ansible.builtin.command: "docker stop {{ _inst.container }}"
@@ -66,7 +77,7 @@
 # copy the UNARCHIVED WAL from the old cluster's pg_wal into the new one. With a long
 # archive_timeout the newest changes sit in the current, not-yet-archived segment — without
 # this a "5 minutes ago" target would silently stop at the last archived segment. Recovery
-# reads pg_wal before restore_command, and stops at recovery_target_time anyway. -n: never
+# reads pg_wal before restore_command, and stops at the target anyway. -n: never
 # overwrite what the base backup brought. Works for a crashed instance too.
 - name: Carry over unarchived WAL from the old data dir
   ansible.builtin.shell: |
@@ -95,7 +106,11 @@
     marker: "# {mark} PITR restore (pitr_restore.yml)"
     block: |
       restore_command = 'if [ -f /archive/wal/%f.gz ]; then gzip -dc /archive/wal/%f.gz > %p; else cp /archive/wal/%f %p; fi'
+      {% if (pitr_target_name | default('')) | length > 0 %}
+      recovery_target_name = '{{ pitr_target_name }}'
+      {% else %}
       recovery_target_time = '{{ pitr_target_time }}'
+      {% endif %}
       recovery_target_action = '{{ pitr_target_action | default("promote") }}'
 
 - name: Signal archive recovery + fix ownership/mode of the data dir
@@ -108,27 +123,76 @@
     chmod 700 "$D"
   changed_when: true
 
-- name: Start the container (postgres replays WAL to the target, then promotes)
-  ansible.builtin.command: "docker start {{ _inst.container }}"
-  changed_when: true
+- name: Recover to the target
+  block:
+    - name: Start the container (postgres replays WAL to the target, then promotes)
+      ansible.builtin.command: "docker start {{ _inst.container }}"
+      changed_when: true
 
-- name: Wait for the instance to accept connections
-  ansible.builtin.command:
-    argv: [docker, exec, "{{ _inst.container }}", pg_isready, -U, "{{ _inst.user }}"]
-  register: _ready
-  until: _ready.rc == 0
-  retries: 60
-  delay: 5
-  changed_when: false
+    - name: Wait for the instance to accept connections
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ _inst.container }}", pg_isready, -U, "{{ _inst.user }}"]
+      register: _ready
+      until: _ready.rc == 0
+      retries: 60
+      delay: 5
+      changed_when: false
 
-- name: Wait until recovery is DONE (promoted out of recovery to the target)
-  ansible.builtin.command:
-    argv: [docker, exec, "{{ _inst.container }}", psql, -U, "{{ _inst.user }}", -tAc, "SELECT pg_is_in_recovery()"]
-  register: _inrec
-  until: (_inrec.stdout | default('t') | trim) == 'f'
-  retries: 60
-  delay: 5
-  changed_when: false
+    - name: Wait until recovery is DONE (promoted out of recovery to the target)
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ _inst.container }}", psql, -U, "{{ _inst.user }}", -tAc, "SELECT pg_is_in_recovery()"]
+      register: _inrec
+      until: (_inrec.stdout | default('t') | trim) == 'f'
+      retries: 60
+      delay: 5
+      changed_when: false
+
+  rescue:
+    - name: Recovery did not finish — putting the pre-restore data dir back
+      ansible.builtin.set_fact:
+        _rollback_failed: true
+
+    - name: Read the reason from the postgres log
+      ansible.builtin.shell: "docker logs --tail 200 {{ _inst.container }} 2>&1 | grep -E 'FATAL|PANIC' | tail -3 || true"
+      register: _pitr_why
+      changed_when: false
+      failed_when: false
+
+    # The pre-restore dir is the cluster as it was when this started (stopped cleanly above).
+    # The failed restore is built from base backup + archive, both still there: delete it.
+    - name: Put {{ _oldmove.stdout | trim }} back and delete the failed restore
+      ansible.builtin.shell: |
+        set -e
+        docker stop {{ _inst.container }} >/dev/null 2>&1 || true
+        FAILED="{{ _datadir }}-failed-pitr-$(date +%Y%m%d-%H%M%S)"
+        mv "{{ _datadir }}" "$FAILED"
+        mv "{{ _oldmove.stdout | trim }}" "{{ _datadir }}"
+        rm -rf "$FAILED"
+        docker start {{ _inst.container }} >/dev/null
+        echo "pre-restore data dir back in place, failed restore deleted"
+      register: _pitr_undo
+      changed_when: true
+      failed_when: false
+
+    - name: Wait for the instance on its old data (best effort)
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ _inst.container }}", pg_isready, -U, "{{ _inst.user }}"]
+      register: _ready2
+      until: _ready2.rc == 0
+      retries: 24
+      delay: 5
+      changed_when: false
+      failed_when: false
+
+    - name: PITR restore FAILED
+      ansible.builtin.fail:
+        msg: >-
+          {{ _inst.container }} did not reach
+          {{ ('restore point ' ~ pitr_target_name) if (pitr_target_name | default('')) | length > 0 else pitr_target_time }}
+          ({{ _pitr_why.stdout_lines | default([]) | join(' | ') }}).
+          {{ _pitr_undo.stdout | default('') | trim }} — the instance runs on the data it had before
+          this restore ({{ 'up' if (_ready2.rc | default(1)) == 0 else 'NOT UP' }}). Check the WAL
+          archive and the target, then try again.
 
 - name: Remove the pre-restore data dir (restore verified OK)
   ansible.builtin.file:
@@ -143,6 +207,7 @@
 - name: Restore done
   ansible.builtin.debug:
     msg: >-
-      PITR restore complete — {{ _inst.container }} recovered to {{ pitr_target_time }}.
+      PITR restore complete — {{ _inst.container }} recovered to
+      {{ ('restore point ' ~ pitr_target_name) if (pitr_target_name | default('')) | length > 0 else pitr_target_time }}.
       {{ 'Pre-restore data dir kept at ' ~ (_oldmove.stdout | trim) if (pitr_keep_old | default(false) | bool) else 'Pre-restore data dir removed.' }}
       A fresh base backup was taken on the new timeline.

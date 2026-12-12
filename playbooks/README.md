@@ -64,6 +64,7 @@ restore-thumbs | fetch-dumps | dumps --force`.
 | **`nextcloud-restore-local.yml`** | Same, but restores from the **local** `./backups/<host>/nextcloud/` pulled by `backup-pull.yml` (no restic needed). |
 | **`immich-restore-local.yml`** | Restore Immich from the **local** `./backups/<host>/immich/`. Guard: `-e immich_restore_confirm=YES`. Stops immich → rsync the upload dir back (`--delete`) → `pg_restore --clean` the `immich` DB on `postgres-business` (ownership safety-net) → restart + wait healthy. Scope with `-e immich_restore_files=false` / `-e immich_restore_db=false`. Only touches the immich DB, so Nextcloud (same instance) is unaffected. |
 | **`postgres-pitr-restore.yml`** | **DESTRUCTIVE** Point-in-Time Recovery of one postgres instance (whole cluster) to a target time from base backup + WAL. `-e pitr_instance=<name> -e pitr_target_time='YYYY-MM-DD HH:MM:SS+00' -e pitr_confirm=YES`. Also the manual rollback lever for a botched upgrade. |
+| **`postgres-pitr-undo.yml`** | Puts the **pre-restore data dir back** after a PITR (manual or upgrade rollback) that could not reach its target and left the instance restarting in archive recovery (`recovery ended before configured recovery target was reached`). The failed restore is kept as `<data dir>-failed-pitr-<stamp>`. `-e pitr_instance=<name> -e pitr_undo_confirm=YES [-e pitr_pre_dir=<dir>]`. Lift the apps' maintenance mode yourself afterwards. |
 
 > Immich's cloud restore (from restic) isn't a dedicated playbook yet — the local one
 > above + PITR on `postgres-business` + the restic `immich` job cover recovery. After any
@@ -80,10 +81,10 @@ passed.
 
 | Playbook | Upgrades | Way back |
 |---|---|---|
-| **`immich-upgrade.yml`** | Immich. `-e immich_upgrade_version=<tag>` | PITR of `postgres-business` + old image |
-| **`nextcloud-upgrade.yml`** | Nextcloud, **one major at a time**. `-e nextcloud_upgrade_version=<tag>` | PITR of `postgres-business` + the pre-upgrade program dir (`html`: the official image keeps the code there, and the old image refuses to start on newer code) + old image |
-| **`authentik-upgrade.yml`** | Authentik server, worker and LDAP outpost together. `-e authentik_upgrade_version=<tag>` | PITR of the `authentik` instance + old images |
-| **`postgres-business-upgrade.yml`** | The shared database **image** of immich + nextcloud within the same Postgres major: Postgres minor, OS packages, pgvector/VectorChord. Runs `ALTER EXTENSION … UPDATE` and rebuilds the VectorChord indexes. `-e postgres_business_upgrade_version=<tag>` | old image first, then PITR to the moment before |
+| **`immich-upgrade.yml`** | Immich. `-e immich_upgrade_version=<tag>` | the `business_db` volume back to its anchor snapshot + old image |
+| **`nextcloud-upgrade.yml`** | Nextcloud, **one major at a time**. `-e nextcloud_upgrade_version=<tag>` | the `business_db` volume back to its anchor snapshot + the pre-upgrade program dir (`html`: the official image keeps the code there, and the old image refuses to start on newer code) + old image |
+| **`authentik-upgrade.yml`** | Authentik server, worker and LDAP outpost together. `-e authentik_upgrade_version=<tag>` | the `authentik` volume (database, media, certs) back to its anchor snapshot + old images |
+| **`postgres-business-upgrade.yml`** | The shared database **image** of immich + nextcloud within the same Postgres major: Postgres minor, OS packages, pgvector/VectorChord. Runs `ALTER EXTENSION … UPDATE` and rebuilds the VectorChord indexes. `-e postgres_business_upgrade_version=<tag>` | old image first, then the `business_db` volume back to its anchor snapshot |
 | **`stack-upgrade.yml`** | Everything without a database of its own (grafana, prometheus, exporters, cadvisor, dozzle, headplane) and services with file-based state (headscale, acme-dns: the state dir is copied before and put back). `-e upgrade_service=<name> -e upgrade_version=<tag>` | previous image (+ state copy) |
 | **`host-upgrade.yml`** | The server itself: all apt sources (Docker, Tailscale, Ubuntu), a newer **Caddy** build with the same DNS plugins (validated against the live Caddyfile before it is swapped in), optionally a reboot. `-e host_upgrade_mode=packages \| packages-reboot \| reboot` | snapper pre/post snapshot pair of `/`; the previous Caddy binary is put back automatically if Caddy does not come up |
 
@@ -95,9 +96,27 @@ Shared options:
 - **`-e force_rollback=true`** — DRILL: roll back at the end **even on success**. Run this
   once before trusting a playbook with a real upgrade; it exercises the whole way back.
   (Not for `host-upgrade.yml`.)
+- **`-e upgrade_no_rollback=true`** — DEBUG (immich, nextcloud, authentik, postgres-business):
+  on failure **nothing is rolled back**; the failed state stays for inspection, immich and
+  nextcloud stay in maintenance mode (authentik: as the failed upgrade left it), and the way
+  back is recorded like after a kept upgrade — `upgrade-rollback.yml -e rollback_service=<svc>`
+  or the portal's "roll back" link, within 72 h. The portal's confirm page has it as the
+  checkbox "Debug: no automatic rollback". The output ends with `LEFT AS IT IS`.
 - **`-e upgrade_health_retries=N`** — health/status poll attempts (×5 s); lower for drills.
-- **`-e upgrade_keep_old=false`** — drop the pre-rollback data dir (default keeps it for
-  inspection: `<data dir>-pre-pitr-<stamp>`; delete it once you no longer need it).
+
+How the database-backed upgrades go back (`tasks/db_snapshot_rollback.yml`): the new images
+are **pulled first** — a registry failure (rate limit, outage) changes nothing, nothing is
+frozen or rolled back. Then the apps are frozen and the **anchor** taken: a restore point in
+the database, a WAL switch, a `CHECKPOINT`, and btrfs **snapshots** of the volumes the catalog
+lists (`snapshots:` — the database volume and the apps' data). Only from the moment the new
+container starts does a failure roll back, and that is a **rename + clone of the anchor
+snapshot** (seconds, nothing rewritten, any size) — PITR rebuilds the whole data dir from a
+base backup and is used only where the host has no snapshot of that volume (to the restore
+point, which a recovery cannot miss the way it can miss a time). Nothing is left behind: the
+renamed old subvolume is deleted once the instance runs on the snapshot; should it not come
+up, the old subvolume is put back, the clone deleted, and the apps **stay in maintenance
+mode** (a half-migrated database must not be written to) — the output ends with
+`MAINTENANCE MODE LEFT ON` and what to do.
 
 ```bash
 # Real upgrade
@@ -128,8 +147,8 @@ ansible-playbook playbooks/upgrade-rollback.yml --limit myserver -e rollback_ser
 
 | Service | How |
 |---|---|
-| immich, nextcloud, postgres_business | They share the `postgres-business` instance, so it goes back **as a whole** (PITR to the upgrade's anchor) — both apps lose their database changes since then. Their data volumes go back to btrfs snapshots taken at the anchor (catalog `snapshots:`), so files and database match. Immich originals on the Storage Box uploaded since are imported again. Any other service on the instance upgraded after the anchor goes back with it. |
-| authentik | PITR of its own instance + the previous images. |
+| immich, nextcloud, postgres_business | They share the `postgres-business` instance, so it goes back **as a whole** (its `business_db` volume to the snapshot taken at the upgrade's anchor; PITR only for a record from before that snapshot existed) — both apps lose their database changes since then. Their data volumes go back to btrfs snapshots taken at the anchor (catalog `snapshots:`), so files and database match. Immich originals on the Storage Box uploaded since are imported again. Any other service on the instance upgraded after the anchor goes back with it. |
+| authentik | Its `authentik` volume (database, media, certs) back to the anchor snapshot + the previous images. |
 | everything else | The previous image, plus the state copy taken before the upgrade (catalog `state_paths:`). |
 
 The previous images are pulled first — if that fails, nothing is changed. The window is
@@ -162,7 +181,8 @@ the repo win on purpose.
 
 | File | Used by |
 |---|---|
-| `pitr_restore.yml` | `postgres-pitr-restore.yml` and the upgrade rollbacks — the actual PITR steps (move data dir aside → extract base + WAL → recover to target → fresh base on the new timeline). |
+| `db_snapshot_rollback.yml` | the upgrade rollbacks and `upgrade-rollback.yml` — a postgres instance's volume back to its anchor snapshot (rename + clone via `volume_snapshot_rollback.yml`), start, verify, WAL archive rotated + fresh base backup, old subvolume deleted; puts the old subvolume back and fails if the instance does not come up. |
+| `pitr_restore.yml` | `postgres-pitr-restore.yml`, and the upgrade rollbacks as the fallback where the host has no snapshot of the volume — the actual PITR steps (move data dir aside → extract base + WAL → recover to a time or restore point → fresh base on the new timeline); puts the old data dir back and fails if recovery does not finish. |
 | `nextcloud_rollback.yml`, `immich_rollback.yml`, `authentik_rollback.yml`, `postgres_business_rollback.yml` | the respective upgrade's rescue **and** its `force_rollback` path. |
 | `stack_upgrade_deploy.yml`, `stack_upgrade_rollback.yml` | `stack-upgrade.yml`: (re)deploy + verify, used for the upgrade and for the rollback alike. |
 | `rollback_prepare.yml`, `rollback_record.yml`, `volume_snapshot_rollback.yml` | the late rollback: snapshots at the anchor, the record, swapping a data volume back. |

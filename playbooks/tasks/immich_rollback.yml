@@ -1,26 +1,41 @@
 ---
 # Roll the business instance + immich back to the pre-upgrade anchor. Included by
 # immich-upgrade.yml from BOTH the rescue (on failure) and the force_rollback drill path
-# (after a successful upgrade). Does NOT fail the play — the caller decides that.
-# immich is already in maintenance mode (write-frozen), so no explicit stop is needed —
-# pitr_restore stops the business container itself. Expects play vars: _biz,
-# _pitr_target, _rollback_version, upgrade_keep_old, upgrade_health_retries.
-- name: PITR the business instance back to the pre-upgrade anchor
+# (after a successful upgrade). Does NOT fail the play on its own — the caller decides that
+# (a database rollback that fails does, see db_snapshot_rollback.yml). immich is in
+# maintenance mode (write-frozen); the database rollback stops the instance itself.
+# Expects play vars: _pitr_target, _pitr_restore_point, _rollback_version, _rb_snapshots,
+# upgrade_health_retries.
+- name: Roll the business instance back to the anchor snapshot
+  ansible.builtin.include_tasks: db_snapshot_rollback.yml
+  vars:
+    dsr_instance: postgres-business
+    dsr_config: business_db
+    dsr_number: "{{ _rb_snapshots.business_db }}"
+  when: _rb_snapshots.business_db is defined
+
+# No snapshot of the database volume (no snapper config business_db on this host): PITR to the
+# restore point set at the anchor instead.
+- name: Roll the business instance back by PITR (no anchor snapshot on this host)
   ansible.builtin.include_tasks: pitr_restore.yml
   vars:
     pitr_instance: postgres-business
     pitr_target_time: "{{ _pitr_target }}"
-    pitr_keep_old: "{{ upgrade_keep_old }}"
+    pitr_target_name: "{{ _pitr_restore_point | default('') }}"
+    pitr_keep_old: false
+  when: _rb_snapshots.business_db is not defined
 
 # NOTE: group_vars needs NO revert here — the upgrade playbook only persists the new
 # version AFTER a fully verified, kept upgrade, so on any rollback the file still holds
-# the pre-upgrade version. We just redeploy the old image via the var override below.
+# the pre-upgrade version. We just redeploy the old image via the var override below
+# (no pull: the image is local — a registry hiccup must not stop the rollback).
 - name: Redeploy immich with the pre-upgrade image
   ansible.builtin.include_role:
     name: compose_stack
   vars:
     stack: immich
     immich_version: "{{ _rollback_version }}"
+    compose_stack_pull: false
 
 - name: Wait for the rolled-back immich to be healthy (so maintenance can be lifted)
   ansible.builtin.command: "docker inspect immich-server -f {{ '{{.State.Health.Status}}' }}"

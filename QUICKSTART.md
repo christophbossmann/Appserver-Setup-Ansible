@@ -238,6 +238,6 @@ pair it with a Storage Box snapshot from about the same time.
 | Snapshots (if enabled) | `https://upgrade.int.<domain>/hooks/snapshots` — list, space freed per snapshot, delete / keep / roll back; Grafana: "Snapshots" |
 | Versions upgraded on the host | `/var/lib/app-upgrade/versions/` (taken over by the next controller run) |
 | Backups on the Storage Box (if enabled) | `<host root>/backup/immich-thumbs/`, `<host root>/backup/db-dumps/<stamp>/` — `storagebox-backup list` on the host |
-| Pre-rollback database dirs | `<data dir>-pre-pitr-<stamp>` next to the data dir — delete when no longer needed |
+| Set-aside database dirs | none by design: a rollback renames + clones a snapshot and deletes the old subvolume; a PITR deletes `<data dir>-pre-pitr-<stamp>` once verified (or puts it back and fails). `pg-pitr-backup` prunes any that linger after 7 days |
 | Public apps | `https://<service>.<domain>` |
 | Debug access to a loopback port | `ssh -L <port>:127.0.0.1:<port> ansible@<host>` |
