@@ -4,7 +4,7 @@
     that:
       - restore_confirm | default('') == 'YES'
       - _br_modes | length > 0
-      - _br_modes.keys() | list | difference(['immich', 'nextcloud', 'authentik', 'headscale', 'github_runner']) | length == 0
+      - _br_modes.keys() | list | difference(['immich', 'nextcloud', 'authentik', 'headscale', 'github_runner', 'ssh_host_keys']) | length == 0
       - _br_modes.values() | list | difference(['FRESH', 'RESTORE']) | length == 0
       - storagebox_enabled | default(false) | bool
       - _br_crypt | length > 0
@@ -14,7 +14,9 @@
       headscale (RESTORE: the VPN state — control server + this node's identity, or the policy
       alone from an older set; FRESH: an empty tailnet), github_runner (RESTORE: the runner's
       registration, same runner without a new token — only on a host with github_runners; FRESH:
-      registers anew with a token); modes FRESH, RESTORE (got {{ _br_modes }})
+      registers anew with a token), ssh_host_keys (RESTORE: the server's SSH host keys, same
+      identity towards every client; FRESH: the keys of the fresh install stay); modes FRESH,
+      RESTORE (got {{ _br_modes }})
       — plus -e restore_confirm=YES and the Storage Box with its rclone crypt remote on this host.
 
 - name: The app's box layout must be the encrypted one
@@ -106,10 +108,11 @@
         fail_msg: "Dump set {{ _br_set }} lacks {{ _br_need | difference(_br_files.stdout_lines) }}"
       vars:
         _br_need: >-
-          {{ _br_restore | reject('in', ['headscale', 'github_runner']) | map('regex_replace', '$', '.dump') | list
+          {{ _br_restore | reject('in', ['headscale', 'github_runner', 'ssh_host_keys']) | map('regex_replace', '$', '.dump') | list
              + (['headscale-noise_private.key'] if (_br_hs_state | bool) else
                 (['headscale-policy.json'] if 'headscale' in _br_restore else []))
-             + (['github-runner.tar'] if 'github_runner' in _br_restore else []) }}
+             + (['github-runner.tar'] if 'github_runner' in _br_restore else [])
+             + (['ssh-host-keys.tar'] if 'ssh_host_keys' in _br_restore else []) }}
 
     - name: Plan
       ansible.builtin.debug:
@@ -117,18 +120,20 @@
           {{ _br_modes.items() | map('join', ':') | join(', ') }} — box folder
           '{{ storagebox_root_path }}', dump set {{ _br_set }}{{ ' (+ Nextcloud config values)' if 'nextcloud-config.json' in _br_files.stdout_lines else '' }}{{
           ' (+ headscale state: control server + node identity)' if (_br_hs_state | bool) else (' (+ headscale policy only — older set)' if 'headscale' in _br_restore else '') }}{{
-          ' (+ GitHub runner registration)' if 'github_runner' in _br_restore else '' }}.
+          ' (+ GitHub runner registration)' if 'github_runner' in _br_restore else '' }}{{
+          ' (+ SSH host keys)' if 'ssh_host_keys' in _br_restore else '' }}.
           Old backup state set aside at the end (*.before-rebuild-{{ _br_stamp }}).
 
     - name: Download the dumps of the restored apps
       ansible.builtin.command:
         argv: >-
           {{ _br_rclone + ['copy', _br_backup ~ '/' ~ _br_sets_dir ~ '/' ~ _br_set, box_restore_work_dir ~ '/' ~ _br_set]
-             + (_br_restore | reject('in', ['headscale', 'github_runner']) | map('regex_replace', '$', '.dump') | map('regex_replace', '^', '--include=') | list)
+             + (_br_restore | reject('in', ['headscale', 'github_runner', 'ssh_host_keys']) | map('regex_replace', '$', '.dump') | map('regex_replace', '^', '--include=') | list)
              + (['--include=nextcloud-config.json'] if 'nextcloud' in _br_restore else [])
              + (['--include=headscale-policy.json', '--include=headscale.sqlite', '--include=headscale-noise_private.key', '--include=tailscaled.state']
                 if 'headscale' in _br_restore else [])
-             + (['--include=github-runner.tar'] if 'github_runner' in _br_restore else []) }}
+             + (['--include=github-runner.tar'] if 'github_runner' in _br_restore else [])
+             + (['--include=ssh-host-keys.tar'] if 'ssh_host_keys' in _br_restore else []) }}
       changed_when: true
 
     - name: Dump dir readable by root only
@@ -137,6 +142,80 @@
         state: directory
         mode: "0700"
         recurse: true
+
+# ---- ssh_host_keys RESTORE: the server's SSH identity back ---------------------------------------
+# A reinstalled host answers with new host keys; every client that connected since (the controller
+# included) stored them. The keys from the set make it the SAME server again. sshd is restarted —
+# the sessions this run holds stay open (each is its own process). Done once per host (marker);
+# again only with -e restore_force=true. ansible.cfg has host_key_checking = false, so the run
+# itself is not bothered by the change; clients that accepted the fresh install's key remove that
+# entry (ssh-keygen -R <host>) and are back to the known identity.
+- name: SSH host keys — the server's identity from the dump set
+  when: "'ssh_host_keys' in _br_restore"
+  vars:
+    _br_sk_tar: "{{ box_restore_work_dir }}/{{ _br_set }}/ssh-host-keys.tar"
+    _br_sk_tmp: "{{ box_restore_work_dir }}/{{ _br_set }}/ssh-host-keys"
+    _br_sk_etc: /etc/ssh
+  block:
+    - name: SSH host keys — temp dir and unpack
+      ansible.builtin.shell: |
+        set -euo pipefail
+        rm -rf '{{ _br_sk_tmp }}'; mkdir -m 700 '{{ _br_sk_tmp }}'
+        tar -C '{{ _br_sk_tmp }}' -xf '{{ _br_sk_tar }}'
+        ls '{{ _br_sk_tmp }}'/ssh_host_*_key >/dev/null
+      args: { executable: /bin/bash }
+      changed_when: false
+
+    - name: SSH host keys — fingerprints now and in the set
+      ansible.builtin.shell: |
+        set -euo pipefail
+        for k in {{ item }}/ssh_host_*_key.pub; do ssh-keygen -lf "$k" | awk '{print $2}'; done | sort
+      args: { executable: /bin/bash }
+      loop: ["{{ _br_sk_etc }}", "{{ _br_sk_tmp }}"]
+      register: _br_sk_fp
+      changed_when: false
+
+    - name: SSH host keys — already the identity from the set
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} already answers with the host keys of set {{ _br_set }} — nothing to replace."
+      when: _br_sk_fp.results[0].stdout == _br_sk_fp.results[1].stdout
+
+    - name: SSH host keys — the set's keys back
+      when: _br_sk_fp.results[0].stdout != _br_sk_fp.results[1].stdout
+      block:
+        - name: SSH host keys — install over the fresh install's keys (modes 0600 / 0644)
+          ansible.builtin.shell: |
+            set -euo pipefail
+            cd '{{ _br_sk_tmp }}'
+            for k in ssh_host_*_key; do
+              install -m 600 "$k" '{{ _br_sk_etc }}'/"$k"
+              install -m 644 "$k.pub" '{{ _br_sk_etc }}'/"$k.pub"
+            done
+          args: { executable: /bin/bash }
+          changed_when: true
+
+        - name: SSH host keys — sshd with the restored identity (open sessions stay)
+          ansible.builtin.systemd:
+            name: ssh
+            state: restarted
+
+        - name: SSH host keys — replaced
+          ansible.builtin.debug:
+            msg: >-
+              Host keys of {{ inventory_hostname }} replaced: {{ _br_sk_fp.results[0].stdout_lines }}
+              -> {{ _br_sk_fp.results[1].stdout_lines }}. A client that accepted the fresh
+              install's key: ssh-keygen -R <host/IP>, then the known identity matches again.
+
+    - name: SSH host keys — the unpacked copy is not needed any more
+      ansible.builtin.file:
+        path: "{{ _br_sk_tmp }}"
+        state: absent
+
+    - name: SSH host keys — restored once on this host
+      ansible.builtin.copy:
+        content: "{{ _br_set }}\n"
+        dest: "{{ box_restore_state_dir }}/ssh_host_keys.done"
+        mode: "0644"
 
 # ---- headscale RESTORE: the VPN state back BEFORE the control server and this node start -------
 # The state lands in the stack's data dir before compose_stack starts headscale (the play order:

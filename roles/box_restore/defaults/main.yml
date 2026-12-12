@@ -32,6 +32,11 @@
 #                       put back before roles/github_runner runs: the same runner, no new token
 #                       (unless GitHub removed it — offline for more than 14 days). Only on a host
 #                       with github_runners; an existing registration only with restore_force.
+#   ssh_host_keys:FRESH   nothing to do — the keys of the fresh install stay, every client accepts
+#                       the new identity once
+#   ssh_host_keys:RESTORE the server's SSH host keys from the dump set (ssh-host-keys.tar) over
+#                       the fresh install's, sshd restarted — the SAME identity towards every
+#                       client; a client that accepted the fresh key: ssh-keygen -R <host>
 # restore_dump_set  YYYYmmdd-HHMMSS of a dump set on the box; empty = the newest
 #
 # Nothing on the box is deleted or overwritten: old folders are renamed aside

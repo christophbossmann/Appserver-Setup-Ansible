@@ -146,6 +146,15 @@ PY
     echo "saved the GitHub runner registration ($(ls "$GR"/*/config/.runner | wc -l) runner(s))"
   fi
 {% endif %}
+{% if storagebox_backup_ssh_host_keys | bool %}
+  # The server's SSH identity (/etc/ssh/ssh_host_*_key + .pub). roles/box_restore
+  # (ssh_host_keys:RESTORE) puts it back, so the rebuilt server answers with the SAME host key
+  # and no client sees "REMOTE HOST IDENTIFICATION HAS CHANGED".
+  if ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
+    (umask 077; cd /etc/ssh && tar -cf "$dir/ssh-host-keys.tar" ssh_host_*_key ssh_host_*_key.pub)
+    echo "saved the SSH host keys ($(ls /etc/ssh/ssh_host_*_key | wc -l) key(s))"
+  fi
+{% endif %}
   "${RCLONE[@]}" copy "$dir" "$SETS/$stamp" --transfers 4
   "${RCLONE[@]}" check "$dir" "$SETS/$stamp" --one-way 2>&1 | tail -1
   # only now, with the new set safely on the box, drop the sets the windows no longer need

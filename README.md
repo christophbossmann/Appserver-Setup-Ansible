@@ -348,6 +348,7 @@ ansible-playbook playbooks/server-all.yml --limit <host> \
 | nextcloud | old data folder renamed aside, installs empty | database + data (set aside for the installer, which needs an empty folder, and put back), instanceid / secret / passwordsalt, file scan |
 | authentik | installs new (blueprints) | database; blueprints + `authentik_bootstrap` re-apply the host's URLs, providers, passwords |
 | headscale | empty tailnet, every device logs in again | the VPN state back before headscale and this node start: headscale's database + noise key (where this host is the `vpn_controller`) and this node's `tailscaled.state` — same control server, same node, nobody logs in again; an older set with only the policy: the policy alone |
+| ssh_host_keys | the fresh install's keys stay, every client accepts the new identity once | the server's SSH host keys from the dump set, sshd restarted — the same identity towards every client (a client that accepted the fresh key: `ssh-keygen -R <host>`) |
 | github_runner | registers anew (`-e github_runner_token=…`) | the runner's registration files back before `roles/github_runner` runs — the same runner, no new token (unless GitHub removed it after 14 days offline); only on a host with `github_runners` |
 
 - An app not listed is left alone; write the list without spaces (`-e` splits on them).

@@ -156,7 +156,8 @@ backup_jobs:
   # registration where one is registered. Only what exists on the host is taken. Keys inside:
   # staged root-only and removed again in post. Restore by hand: db.sqlite + noise_private.key
   # to <headscale_data_dir>/data/, tailscaled.state to /var/lib/tailscale/ (tailscaled stopped),
-  # <name>/config/ to <github_runner_dir>/ — before the services start. Staged in `infra-state`
+  # <name>/config/ to <github_runner_dir>/ — before the services start; ssh-host-keys.tar to
+  # /etc/ssh/ (then systemctl restart ssh). Staged in `infra-state`
   # (not `infra`) so the local pull lands in infra/infra-state/, not infra/infra/ (basename rule above).
   - name: infra
     pre:
@@ -174,6 +175,7 @@ backup_jobs:
         if ls "$gr"/*/config/.runner >/dev/null 2>&1; then
           find "$gr" -mindepth 2 -maxdepth 2 -type d -name config -printf '%P\n' | tar -C "$gr" -cf "$d/github-runner.tar" -T -
         fi
+        (cd /etc/ssh && tar -cf "$d/ssh-host-keys.tar" ssh_host_*_key ssh_host_*_key.pub)
         chmod 600 "$d"/* 2>/dev/null || true
         ls -l "$d"
     paths:

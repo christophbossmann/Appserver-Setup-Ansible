@@ -61,6 +61,10 @@ storagebox_backup_headscale_state: "{{ storagebox_backup_remote | default('') | 
 # (roles/github_runner, <dir>/<name>/config), so a rebuilt server comes back as the SAME runner
 # without a new token (box_restore, github_runner:RESTORE). Credentials inside: encrypted target only.
 storagebox_backup_github_runner: "{{ storagebox_backup_remote | default('') | length > 0 }}"
+# With each set: ssh-host-keys.tar — the server's SSH identity (/etc/ssh/ssh_host_*_key + .pub),
+# so a rebuilt server answers with the SAME host key (box_restore, ssh_host_keys:RESTORE) and no
+# client sees "REMOTE HOST IDENTIFICATION HAS CHANGED". Private keys inside: encrypted target only.
+storagebox_backup_ssh_host_keys: "{{ storagebox_backup_remote | default('') | length > 0 }}"
 # name = file name on the box; container/user/db = where pg_dump runs.
 storagebox_backup_databases:
   - { name: authentik, container: authentik-postgres, user: authentik, db: authentik }
