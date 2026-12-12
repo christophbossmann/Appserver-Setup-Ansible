@@ -20,8 +20,9 @@ overall_rc=0
 if want_job {{ job.name }}; then
 echo "=== job: {{ job.name }} ==="
 job_rc=0
+{# each step in a subshell: a multi-line step (set -e, variables) stays inside it #}
 {% for cmd in job.pre | default([]) %}
-if ! {{ cmd }}; then echo "PRE FAILED: {{ cmd }}"; job_rc=1; fi
+if ! ( {{ cmd }} ); then echo "PRE FAILED: {{ job.name }} step {{ loop.index }}"; job_rc=1; fi
 {% endfor %}
 if [ "$job_rc" -eq 0 ]; then
   if ! restic backup --tag {{ job.name }} {% for p in job.paths %}"{{ p }}" {% endfor %}; then
@@ -29,7 +30,7 @@ if [ "$job_rc" -eq 0 ]; then
   fi
 fi
 {% for cmd in job.post | default([]) %}
-{{ cmd }} || { echo "POST FAILED: {{ cmd }}"; job_rc=1; }
+( {{ cmd }} ) || { echo "POST FAILED: {{ job.name }} step {{ loop.index }}"; job_rc=1; }
 {% endfor %}
 [ "$job_rc" -ne 0 ] && overall_rc=1
 fi

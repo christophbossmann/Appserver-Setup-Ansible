@@ -149,3 +149,33 @@ backup_jobs:
       {{ ['.snapshots/', 'backups/']
          + ([] if backup_immich_thumbs | bool else ['thumbs/'])
          + ([] if backup_immich_encoded_video | bool else ['encoded-video/']) }}
+  # What makes a rebuilt server the SAME control server, node and runner — the files the
+  # Storage Box dump sets carry too (roles/storagebox_backup; roles/box_restore puts them back
+  # on a rebuild): headscale's database (consistent copy through SQLite's backup API) + noise
+  # key + policy where headscale runs, this node's tailscaled.state, the GitHub runner
+  # registration where one is registered. Only what exists on the host is taken. Keys inside:
+  # staged root-only and removed again in post. Restore by hand: db.sqlite + noise_private.key
+  # to <headscale_data_dir>/data/, tailscaled.state to /var/lib/tailscale/ (tailscaled stopped),
+  # <name>/config/ to <github_runner_dir>/ — before the services start.
+  - name: infra
+    pre:
+      - |
+        set -euo pipefail
+        d="{{ backup_dump_dir }}/infra"; rm -rf "$d"; mkdir -m 700 -p "$d"
+        hs="{{ headscale_data_dir | default('/opt/headscale') }}/data"
+        if docker ps -q --filter name=^headscale$ --filter status=running 2>/dev/null | grep -qxE '[0-9a-f]{12}'; then
+          python3 -c 'import sqlite3, sys; s = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True); d = sqlite3.connect(sys.argv[2]); s.backup(d); d.close()' "$hs/db.sqlite" "$d/headscale.sqlite"
+          install -m 600 "$hs/noise_private.key" "$d/headscale-noise_private.key"
+          docker exec headscale headscale policy get > "$d/headscale-policy.json"
+        fi
+        if [ -s /var/lib/tailscale/tailscaled.state ]; then install -m 600 /var/lib/tailscale/tailscaled.state "$d/tailscaled.state"; fi
+        gr="{{ github_runner_dir | default('/opt/github-runner') }}"
+        if ls "$gr"/*/config/.runner >/dev/null 2>&1; then
+          find "$gr" -mindepth 2 -maxdepth 2 -type d -name config -printf '%P\n' | tar -C "$gr" -cf "$d/github-runner.tar" -T -
+        fi
+        chmod 600 "$d"/* 2>/dev/null || true
+        ls -l "$d"
+    paths:
+      - "{{ backup_dump_dir }}/infra"
+    post:
+      - "rm -rf {{ backup_dump_dir }}/infra"

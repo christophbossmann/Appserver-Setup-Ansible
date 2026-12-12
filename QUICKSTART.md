@@ -161,7 +161,9 @@ ansible-playbook playbooks/backup-pull.yml --limit <host> \
   -e backup_only=immich,nextcloud -e backup_pull_originals=false
 
 # BACKUPS ON THE STORAGE BOX (hosts with storagebox_backup_enabled; run ON the host as root):
-#   immich thumbnails are mirrored nightly, database dumps written every 4 days (4 sets kept).
+#   immich thumbnails mirrored nightly; database dump sets nightly (newest + the first of every
+#   4-day window back to ~17 days), each with the Nextcloud config values, the VPN state and the
+#   GitHub runner registration.
 #   storagebox-backup list              # what is there
 #   storagebox-backup restore-thumbs    # copy the thumbnails back
 #   storagebox-backup fetch-dumps       # download the newest dump set, then pg_restore
@@ -232,7 +234,7 @@ pair it with a Storage Box snapshot from about the same time.
 | Service data | `/opt/<service>/` on the host |
 | Rendered Caddyfile | `/etc/caddy/Caddyfile` |
 | acme-dns registration backup | `~/.ansible/acmedns/<host>.json` (controller) |
-| Tailscale identity backup | `~/.ansible/tailscale-state/<host>.state` (controller) |
+| VPN state + GitHub runner registration (headscale db + noise key, `tailscaled.state`, `github-runner.tar`) | every Storage Box dump set (`restore_apps=headscale:RESTORE,github_runner:RESTORE` puts them back) and the local pull (`<host>/infra/`) |
 | Internal UIs | `https://<service>.int.<domain>` (via Tailscale) |
 | Upgrade page (if enabled) | `https://upgrade.int.<domain>/` — log of a run: the "log" link there, or `journalctl -t app-upgrade` on the host |
 | Snapshots (if enabled) | `https://upgrade.int.<domain>/hooks/snapshots` — list, space freed per snapshot, delete / keep / roll back; Grafana: "Snapshots" |
