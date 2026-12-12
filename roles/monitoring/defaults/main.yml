@@ -245,13 +245,29 @@ monitoring_alert_cert_critical_days: 3
 monitoring_alert_pitr_wal_max_hours: 3           # no WAL archived for this long (archive_timeout 1 h)
 monitoring_alert_pitr_base_max_hours: 30         # newest base backup older than this (daily job)
 monitoring_alert_box_thumbs_max_hours: 50        # Storage Box thumbnail mirror (nightly)
-monitoring_alert_box_dumps_max_days: 5           # Storage Box database dumps (every 4 days)
+monitoring_alert_box_dumps_max_days: 2           # Storage Box database dumps (nightly): two nights missed
 monitoring_alert_restarts: 3                     # container starts within 30 min
 monitoring_alert_image_max_age_days: 180         # info: image build older than this
 monitoring_alert_unassigned_gib: 20              # info: disk space no directory accounts for
 monitoring_alert_reboot_pending_days: 7          # info: the system asked for a reboot this long ago
 monitoring_alert_security_pending_days: 3        # info: security updates pending this long
                                                  #   (unattended-upgrades installs them daily -> stuck)
+# WARNING when a newer same-major version of one of these images has been available for this
+# long (nightly registry comparison, trivy-metrics; same-major = the patch line, a new major /
+# release line is a planned step, not a lag). For the services where lagging hurts: the
+# security boundary (identity, VPN control, public DNS, public routes) and apps whose CLIENTS
+# update on their own and must match the server — the headscale lesson: Tailscale 1.106 +
+# headscale < 0.29.8 = "connected" but no tunnel, and the VPN-only upgrade page out of reach.
+# Images that follow another one's version (authentik ldap) are upgraded together with it and
+# not listed twice. Immich is left out on purpose: it releases almost weekly, a 7-day rule would
+# dictate a weekly upgrade; its mobile app tells the user when the server is too old.
+monitoring_alert_lag_days: 7
+monitoring_alert_lag_images:
+  - ghcr.io/juanfont/headscale         # VPN control server (phones' Tailscale app auto-updates)
+  - ghcr.io/goauthentik/server         # identity provider, internet-facing
+  - nextcloud                          # internet-facing, desktop/mobile clients
+  - binwiederhier/ntfy                 # public route (the phone's alert channel)
+  - joohoi/acme-dns                    # public DNS listener on :53
 
 # Warnings are held during these hours and sent when they end; daily hints are sent only in
 # the info window (and repeated once a day while they hold). Local time of the timezone.

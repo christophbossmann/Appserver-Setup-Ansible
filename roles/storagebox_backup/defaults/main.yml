@@ -6,8 +6,8 @@
 #   thumbs  the immich thumbnails/previews are mirrored to the box every night. They can be
 #           regenerated from the originals (which already live on the box), but that takes
 #           hours of CPU — fetching them back takes minutes.
-#   dumps   a pg_dump (custom format) of each listed database every N days, the last K sets
-#           kept. PITR (roles/postgres_pitr) covers "back to 10 minutes ago" but lives on the
+#   dumps   a pg_dump (custom format) of each listed database every night; kept: the newest set
+#           and the first set of every 4-day window back to ~17 days (5-6 sets). PITR (roles/postgres_pitr) covers "back to 10 minutes ago" but lives on the
 #           same disk as the databases; these dumps are the copy that survives the server.
 #
 # Both talk to the box with rclone directly (SFTP, the storagebox role's config + key) — not
@@ -32,9 +32,14 @@ storagebox_backup_thumbs_max_delete: 2000
 
 # --- database dumps ---------------------------------------------------------------------
 storagebox_backup_dumps_enabled: true
-storagebox_backup_dump_interval_days: 4
-storagebox_backup_dump_keep: 4
-# The timer fires daily; the script itself decides whether the newest set is old enough.
+storagebox_backup_dump_interval_days: 1
+# Retention in calendar windows of N days: the newest set + the FIRST set of the current window
+# and of the last <windows> windows before it. 4 x 4 = sets aged 0, 1, 5, 9, 13, 17 days (the
+# ages shift by up to 3 days through a window). A set kept once stays until its window ages out.
+storagebox_backup_dump_window_days: 4
+storagebox_backup_dump_windows: 4
+# The timer fires daily; the script itself decides whether the newest set is old enough
+# (a set made with `dumps --force` during the day makes the next night skip).
 storagebox_backup_dumps_oncalendar: "*-*-* 03:50:00"
 storagebox_backup_dump_workdir: "{{ backup_dump_dir | default('/opt/backups') }}/storagebox-dumps"
 # With each set: nextcloud-config.json (instanceid, secret, passwordsalt from config.php) —

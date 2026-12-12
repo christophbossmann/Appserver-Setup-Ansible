@@ -627,12 +627,15 @@
   changed_when: "'Pull complete' in monitoring_pull.stderr or 'Downloaded' in monitoring_pull.stderr"
   when: not ansible_check_mode
 
+# --remove-orphans: an exporter whose database no longer runs here (e.g. a stopped
+# postgres-business) leaves the compose file — its container goes too, instead of polling a
+# database that is not there.
 - name: Start monitoring stack
-  ansible.builtin.command: docker compose up -d
+  ansible.builtin.command: docker compose up -d --remove-orphans
   args:
     chdir: /opt/monitoring
   register: monitoring_up
-  changed_when: "monitoring_up.stderr is search('Started|Creating|Created|Recreating|Recreated')"
+  changed_when: "monitoring_up.stderr is search('Started|Creating|Created|Recreating|Recreated|Removing|Removed')"
   when: not ansible_check_mode
 
 # No failed_when: false — a Grafana that never becomes healthy must fail the

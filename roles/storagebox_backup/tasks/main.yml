@@ -7,7 +7,7 @@
       - { name: thumbs, enabled: "{{ storagebox_backup_thumbs_enabled | bool }}", args: thumbs, oncalendar: "{{ storagebox_backup_thumbs_oncalendar }}",
           desc: "Mirror the immich thumbnails to the Storage Box" }
       - { name: dumps, enabled: "{{ storagebox_backup_dumps_enabled | bool }}", args: dumps, oncalendar: "{{ storagebox_backup_dumps_oncalendar }}",
-          desc: "Database dumps to the Storage Box (every {{ storagebox_backup_dump_interval_days }} days, keep {{ storagebox_backup_dump_keep }})" }
+          desc: "Database dumps to the Storage Box (every {{ storagebox_backup_dump_interval_days }} day(s), first set per {{ storagebox_backup_dump_window_days }}-day window kept)" }
   block:
     - name: Require the Storage Box
       ansible.builtin.assert:

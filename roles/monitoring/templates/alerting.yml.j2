@@ -68,6 +68,16 @@
    'expr': 'up{job!="blackbox"} == 0',
    'summary': 'Prometheus cannot scrape << $labels.job >> (<< $labels.instance >>)'},
 ] -%}
+{#- a newer same-major version of a must-not-lag image (monitoring_alert_lag_images) now AND
+    monitoring_alert_lag_days ago (the version label may differ between the two: on (image)) -#}
+{%- if monitoring_alert_lag_images | default([]) | length > 0 %}
+{%- set lag = 'trivy_image_newer_version_info{target="same-major", image=~"(' ~ (monitoring_alert_lag_images | join('|')) ~ '):.*"}' -%}
+{%- set rules = rules + [
+  {'uid': 'image-lagging', 'group': 'slow', 'title': 'Service lagging behind its releases', 'severity': 'warning', 'for': '0s',
+   'expr': 'max by (image, version) (' ~ lag ~ ') and on (image) max by (image) (' ~ lag ~ ' offset ' ~ monitoring_alert_lag_days ~ 'd)',
+   'summary': '<< $labels.image >>: version << $labels.version >> has been out for ' ~ monitoring_alert_lag_days ~ '+ days — upgrade it (upgrade page) before its clients move ahead'},
+] -%}
+{%- endif %}
 {%- set hints = [
   {'uid': 'vulns-fixable', 'title': 'Fixable critical vulnerabilities', 'severity': 'info', 'for': '0s',
    'expr': 'trivy_image_vulnerabilities{fixable="true", severity="CRITICAL"} > 0 and (trivy_image_vulnerabilities{fixable="true", severity="CRITICAL"} offset 7d) > 0',
