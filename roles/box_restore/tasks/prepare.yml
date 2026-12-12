@@ -59,9 +59,25 @@
 - name: Restore — the dump set
   when: _br_restore | length > 0
   block:
+    # the sets folder: restore-sets (storagebox_backup_sets_dir), or db-dumps on a box the
+    # backup script has not renamed yet
+    - name: The sets folder on the box
+      ansible.builtin.shell: |
+        R=(rclone --config '{{ storagebox_config_file }}')
+        n='{{ storagebox_backup_sets_dir | default("restore-sets") }}'
+        if [ -n "$("${R[@]}" lsf --dirs-only '{{ _br_backup }}/'"$n" 2>/dev/null)" ] \
+           || [ -z "$("${R[@]}" lsf --dirs-only '{{ _br_backup }}/db-dumps' 2>/dev/null)" ]; then echo "$n"; else echo db-dumps; fi
+      args: { executable: /bin/bash }
+      register: _br_sets_dir_out
+      changed_when: false
+
+    - name: Remember it
+      ansible.builtin.set_fact:
+        _br_sets_dir: "{{ _br_sets_dir_out.stdout | trim }}"
+
     - name: Dump sets on the box
       ansible.builtin.command:
-        argv: "{{ _br_rclone + ['lsf', '--dirs-only', _br_backup ~ '/db-dumps'] }}"
+        argv: "{{ _br_rclone + ['lsf', '--dirs-only', _br_backup ~ '/' ~ _br_sets_dir] }}"
       register: _br_sets
       changed_when: false
 
@@ -73,7 +89,7 @@
 
     - name: Files in the dump set
       ansible.builtin.command:
-        argv: "{{ _br_rclone + ['lsf', _br_backup ~ '/db-dumps/' ~ _br_set] }}"
+        argv: "{{ _br_rclone + ['lsf', _br_backup ~ '/' ~ _br_sets_dir ~ '/' ~ _br_set] }}"
       register: _br_files
       changed_when: false
       failed_when: _br_files.rc != 0 or (_br_set | length == 0)
@@ -107,7 +123,7 @@
     - name: Download the dumps of the restored apps
       ansible.builtin.command:
         argv: >-
-          {{ _br_rclone + ['copy', _br_backup ~ '/db-dumps/' ~ _br_set, box_restore_work_dir ~ '/' ~ _br_set]
+          {{ _br_rclone + ['copy', _br_backup ~ '/' ~ _br_sets_dir ~ '/' ~ _br_set, box_restore_work_dir ~ '/' ~ _br_set]
              + (_br_restore | reject('in', ['headscale', 'github_runner']) | map('regex_replace', '$', '.dump') | map('regex_replace', '^', '--include=') | list)
              + (['--include=nextcloud-config.json'] if 'nextcloud' in _br_restore else [])
              + (['--include=headscale-policy.json', '--include=headscale.sqlite', '--include=headscale-noise_private.key', '--include=tailscaled.state']

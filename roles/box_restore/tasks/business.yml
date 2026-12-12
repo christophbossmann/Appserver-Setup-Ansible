@@ -294,7 +294,8 @@
 
     # ---- backups: a new start, the old ones kept -----------------------------------------
     # The new server's backup jobs start right away; their dump rotation would push the old
-    # sets out, so db-dumps/ is set aside. The thumbnail mirror is one folder, not sets: it
+    # sets out, so the sets folder (restore-sets/, or db-dumps/ from before the rename) is set
+    # aside. The thumbnail mirror is one folder, not sets: it
     # stays in use after immich:RESTORE (it matches the restored database — the nightly mirror
     # only adds what is new); otherwise it belongs to the old database and goes aside too.
     - name: Backups — was immich restored on this host (this run or an earlier one)?
@@ -307,7 +308,7 @@
         set -uo pipefail
         R=(rclone --config '{{ storagebox_config_file }}')
         b='{{ _br_plain_own }}/{{ storagebox_backup_dir | default("backup") }}'
-        for d in db-dumps {{ '' if _br_im_done.stat.exists else 'immich-thumbs' }}; do
+        for d in {{ storagebox_backup_sets_dir | default('restore-sets') }} db-dumps {{ '' if _br_im_done.stat.exists else 'immich-thumbs' }}; do
           if [ -n "$("${R[@]}" lsf --max-depth 1 "$b/$d" 2>/dev/null)" ]; then
             "${R[@]}" moveto "$b/$d" "$b/$d.before-rebuild-{{ _br_stamp }}" && echo "MOVED $d -> $d.before-rebuild-{{ _br_stamp }}"
           else

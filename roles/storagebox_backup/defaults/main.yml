@@ -13,11 +13,15 @@
 # Both talk to the box with rclone directly (SFTP, the storagebox role's config + key) — not
 # through the FUSE mount, whose VFS cache is sized for immich's originals.
 # On the box:  <storagebox_root_path>/<storagebox_backup_dir>/immich-thumbs/
-#              <storagebox_root_path>/<storagebox_backup_dir>/db-dumps/<YYYYmmdd-HHMMSS>/<name>.dump
+#              <storagebox_root_path>/<storagebox_backup_dir>/restore-sets/<YYYYmmdd-HHMMSS>/<name>.dump + state files
 # Restore:     storagebox-backup list | restore-thumbs | fetch-dumps [<set>]   (on the host)
 storagebox_backup_enabled: false
 
 storagebox_backup_dir: backup
+# The folder of the sets inside it. A set is everything a rebuild restores from: the database
+# dumps, the Nextcloud config values, the VPN state, the runner registration — hence not
+# "db-dumps" any more; a folder still named db-dumps is renamed by the next backup run.
+storagebox_backup_sets_dir: restore-sets
 # Write through an rclone crypt remote instead (roles/storagebox storagebox_crypt_remotes), e.g.
 # "box-crypt:backup" — contents and file names encrypted on the box. Empty = plain.
 storagebox_backup_remote: ""

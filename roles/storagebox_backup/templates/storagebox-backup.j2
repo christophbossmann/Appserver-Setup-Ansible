@@ -34,7 +34,14 @@ metric() {   # <job> <bytes> — success timestamp + size, for the dashboards
     echo "storagebox_backup_size_bytes{job=\"$1\"} $2"; } > "$f.tmp" && mv "$f.tmp" "$f"
 }
 remote_size() { "${RCLONE[@]}" size --json "$1" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["bytes"])' 2>/dev/null || echo 0; }
-sets() { "${RCLONE[@]}" lsf --dirs-only "$REMOTE/db-dumps" 2>/dev/null | tr -d '/' | grep -E '^[0-9]{8}-[0-9]{6}$' | sort || true; }
+SETS="$REMOTE/{{ storagebox_backup_sets_dir | default('restore-sets') }}"
+# the sets folder was called db-dumps before it held more than dumps: rename once (server-side)
+migrate_sets() {
+  [ -z "$("${RCLONE[@]}" lsf --dirs-only "$SETS" 2>/dev/null)" ] || return 0
+  [ -n "$("${RCLONE[@]}" lsf --dirs-only "$REMOTE/db-dumps" 2>/dev/null)" ] || return 0
+  "${RCLONE[@]}" moveto "$REMOTE/db-dumps" "$SETS" && echo "renamed db-dumps -> ${SETS##*/} on the box"
+}
+sets() { migrate_sets >&2; "${RCLONE[@]}" lsf --dirs-only "$SETS" 2>/dev/null | tr -d '/' | grep -E '^[0-9]{8}-[0-9]{6}$' | sort || true; }
 # Sets to keep: the newest one, plus the FIRST set of each WINDOW_DAYS-day window — the current
 # window and the WINDOWS before it. Windows are fixed on the calendar (days since 1970 / WINDOW_DAYS),
 # so a set kept once stays until its window is out of range. Daily dumps, 4 x 4 days: ages
@@ -139,17 +146,17 @@ PY
     echo "saved the GitHub runner registration ($(ls "$GR"/*/config/.runner | wc -l) runner(s))"
   fi
 {% endif %}
-  "${RCLONE[@]}" copy "$dir" "$REMOTE/db-dumps/$stamp" --transfers 4
-  "${RCLONE[@]}" check "$dir" "$REMOTE/db-dumps/$stamp" --one-way 2>&1 | tail -1
+  "${RCLONE[@]}" copy "$dir" "$SETS/$stamp" --transfers 4
+  "${RCLONE[@]}" check "$dir" "$SETS/$stamp" --one-way 2>&1 | tail -1
   # only now, with the new set safely on the box, drop the sets the windows no longer need
   local keep old
   keep=" $(keep_sets | tr '\n' ' ') "
   for old in $(sets); do
     [[ "$keep" == *" $old "* ]] && continue
-    "${RCLONE[@]}" purge "$REMOTE/db-dumps/$old"; echo "removed old set $old"
+    "${RCLONE[@]}" purge "$SETS/$old"; echo "removed old set $old"
   done
-  metric dumps "$(remote_size "$REMOTE/db-dumps")"
-  echo "dump set $stamp on the box; sets kept: $(sets | tr '\n' ' ')"
+  metric dumps "$(remote_size "$SETS")"
+  echo "restore set $stamp on the box; sets kept: $(sets | tr '\n' ' ')"
 }
 
 case "${1:-}" in
@@ -157,15 +164,15 @@ case "${1:-}" in
   dumps)  dumps "${2:-}" ;;
   list)
     echo "thumbs:  $("${RCLONE[@]}" size "$REMOTE/immich-thumbs" 2>/dev/null | tr '\n' ' ')"
-    echo "dump sets:"; for s in $(sets); do echo "  $s  $("${RCLONE[@]}" lsf --format sp "$REMOTE/db-dumps/$s" | tr '\n' ' ')"; done ;;
+    echo "restore sets (${SETS##*/}):"; for s in $(sets); do echo "  $s  $("${RCLONE[@]}" lsf --format sp "$SETS/$s" | tr '\n' ' ')"; done ;;
   restore-thumbs)
     mkdir -p "$THUMBS_SRC"
     "${RCLONE[@]}" copy "$REMOTE/immich-thumbs" "$THUMBS_SRC" --transfers 8 --checkers 16 --stats-one-line -v 2>&1 | tail -3
     echo "thumbs copied back to $THUMBS_SRC — check ownership matches the rest of the immich data dir" ;;
   fetch-dumps)
-    s="${2:-$(sets | tail -1)}"; [ -n "$s" ] || { echo "no dump set on the box" >&2; exit 1; }
+    s="${2:-$(sets | tail -1)}"; [ -n "$s" ] || { echo "no restore set on the box" >&2; exit 1; }
     mkdir -p "$WORK/$s"; chmod 700 "$WORK" "$WORK/$s"
-    "${RCLONE[@]}" copy "$REMOTE/db-dumps/$s" "$WORK/$s"
+    "${RCLONE[@]}" copy "$SETS/$s" "$WORK/$s"
     echo "downloaded to $WORK/$s:"; ls -l "$WORK/$s"
     echo "restore one with e.g.:  docker exec -i <container> pg_restore -U <user> -d <db> --clean --if-exists < $WORK/$s/<name>.dump" ;;
   *) sed -n '2,11p' "$0"; exit 2 ;;

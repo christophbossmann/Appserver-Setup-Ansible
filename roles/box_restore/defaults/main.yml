@@ -35,8 +35,8 @@
 # restore_dump_set  YYYYmmdd-HHMMSS of a dump set on the box; empty = the newest
 #
 # Nothing on the box is deleted or overwritten: old folders are renamed aside
-# (<folder>.before-fresh-<stamp>) or used in place. In every rebuild backup/db-dumps is renamed
-# too (db-dumps.before-rebuild-<stamp>, after the restore read from it), so the new server's
+# (<folder>.before-fresh-<stamp>) or used in place. In every rebuild backup/restore-sets is renamed
+# too (restore-sets.before-rebuild-<stamp>, after the restore read from it), so the new server's
 # dump rotation cannot push out the last good sets; the thumbnail mirror stays in use after
 # immich:RESTORE (it matches the restored database), else it goes aside as well. Remove the
 # *.before-* folders by hand once everything checks out.

@@ -352,7 +352,7 @@ ansible-playbook playbooks/server-all.yml --limit <host> \
 
 - An app not listed is left alone; write the list without spaces (`-e` splits on them).
 - **Nothing on the box is deleted or overwritten** — old folders are renamed aside
-  (`<folder>.before-fresh-<stamp>`) or used in place. In every rebuild `backup/db-dumps` goes
+  (`<folder>.before-fresh-<stamp>`) or used in place. In every rebuild `backup/restore-sets` goes
   aside too (`.before-rebuild-<stamp>`, after the restore read from it), so the new server's
   dump rotation cannot push out the last good sets; the thumbnail mirror stays in use after
   `immich:RESTORE` (it matches the restored database), else it goes aside as well. Remove the
