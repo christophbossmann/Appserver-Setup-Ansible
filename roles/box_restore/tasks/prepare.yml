@@ -4,14 +4,17 @@
     that:
       - restore_confirm | default('') == 'YES'
       - _br_modes | length > 0
-      - _br_modes.keys() | list | difference(['immich', 'nextcloud', 'authentik', 'headscale']) | length == 0
+      - _br_modes.keys() | list | difference(['immich', 'nextcloud', 'authentik', 'headscale', 'github_runner']) | length == 0
       - _br_modes.values() | list | difference(['FRESH', 'RESTORE']) | length == 0
       - storagebox_enabled | default(false) | bool
       - _br_crypt | length > 0
+      - ('github_runner' not in _br_modes) or ((github_runners | default([])) | length > 0)
     fail_msg: >-
       restore_apps needs <app>:<MODE> pairs without spaces — apps immich, nextcloud, authentik,
       headscale (RESTORE: the VPN state — control server + this node's identity, or the policy
-      alone from an older set; FRESH: an empty tailnet); modes FRESH, RESTORE (got {{ _br_modes }})
+      alone from an older set; FRESH: an empty tailnet), github_runner (RESTORE: the runner's
+      registration, same runner without a new token — only on a host with github_runners; FRESH:
+      registers anew with a token); modes FRESH, RESTORE (got {{ _br_modes }})
       — plus -e restore_confirm=YES and the Storage Box with its rclone crypt remote on this host.
 
 - name: The app's box layout must be the encrypted one
@@ -87,26 +90,29 @@
         fail_msg: "Dump set {{ _br_set }} lacks {{ _br_need | difference(_br_files.stdout_lines) }}"
       vars:
         _br_need: >-
-          {{ _br_restore | reject('equalto', 'headscale') | map('regex_replace', '$', '.dump') | list
+          {{ _br_restore | reject('in', ['headscale', 'github_runner']) | map('regex_replace', '$', '.dump') | list
              + (['headscale-noise_private.key'] if (_br_hs_state | bool) else
-                (['headscale-policy.json'] if 'headscale' in _br_restore else [])) }}
+                (['headscale-policy.json'] if 'headscale' in _br_restore else []))
+             + (['github-runner.tar'] if 'github_runner' in _br_restore else []) }}
 
     - name: Plan
       ansible.builtin.debug:
         msg: >-
           {{ _br_modes.items() | map('join', ':') | join(', ') }} — box folder
           '{{ storagebox_root_path }}', dump set {{ _br_set }}{{ ' (+ Nextcloud config values)' if 'nextcloud-config.json' in _br_files.stdout_lines else '' }}{{
-          ' (+ headscale state: control server + node identity)' if (_br_hs_state | bool) else (' (+ headscale policy only — older set)' if 'headscale' in _br_restore else '') }}.
+          ' (+ headscale state: control server + node identity)' if (_br_hs_state | bool) else (' (+ headscale policy only — older set)' if 'headscale' in _br_restore else '') }}{{
+          ' (+ GitHub runner registration)' if 'github_runner' in _br_restore else '' }}.
           Old backup state set aside at the end (*.before-rebuild-{{ _br_stamp }}).
 
     - name: Download the dumps of the restored apps
       ansible.builtin.command:
         argv: >-
           {{ _br_rclone + ['copy', _br_backup ~ '/db-dumps/' ~ _br_set, box_restore_work_dir ~ '/' ~ _br_set]
-             + (_br_restore | reject('equalto', 'headscale') | map('regex_replace', '$', '.dump') | map('regex_replace', '^', '--include=') | list)
+             + (_br_restore | reject('in', ['headscale', 'github_runner']) | map('regex_replace', '$', '.dump') | map('regex_replace', '^', '--include=') | list)
              + (['--include=nextcloud-config.json'] if 'nextcloud' in _br_restore else [])
              + (['--include=headscale-policy.json', '--include=headscale.sqlite', '--include=headscale-noise_private.key', '--include=tailscaled.state']
-                if 'headscale' in _br_restore else []) }}
+                if 'headscale' in _br_restore else [])
+             + (['--include=github-runner.tar'] if 'github_runner' in _br_restore else []) }}
       changed_when: true
 
     - name: Dump dir readable by root only

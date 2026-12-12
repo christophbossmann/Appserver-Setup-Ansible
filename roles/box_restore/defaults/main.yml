@@ -27,6 +27,11 @@
 #                       logs in again. A live tailscale login is never replaced; an existing
 #                       headscale database only with -e restore_force=true. An older set that
 #                       has only headscale-policy.json: the policy alone.
+#   github_runner:FRESH   nothing to do — roles/github_runner registers anew (needs a token)
+#   github_runner:RESTORE the runner's registration files from the dump set (github-runner.tar),
+#                       put back before roles/github_runner runs: the same runner, no new token
+#                       (unless GitHub removed it — offline for more than 14 days). Only on a host
+#                       with github_runners; an existing registration only with restore_force.
 # restore_dump_set  YYYYmmdd-HHMMSS of a dump set on the box; empty = the newest
 #
 # Nothing on the box is deleted or overwritten: old folders are renamed aside

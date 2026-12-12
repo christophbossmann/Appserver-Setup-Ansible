@@ -53,6 +53,10 @@ storagebox_backup_nextcloud_config: "{{ storagebox_backup_remote | default('') |
 # alone, for a restore that wants only that); on every host: tailscaled.state (this node's own
 # identity). Keys inside: only onto an encrypted target.
 storagebox_backup_headscale_state: "{{ storagebox_backup_remote | default('') | length > 0 }}"
+# With each set: github-runner.tar — the registration files of the GitHub runner(s) on this host
+# (roles/github_runner, <dir>/<name>/config), so a rebuilt server comes back as the SAME runner
+# without a new token (box_restore, github_runner:RESTORE). Credentials inside: encrypted target only.
+storagebox_backup_github_runner: "{{ storagebox_backup_remote | default('') | length > 0 }}"
 # name = file name on the box; container/user/db = where pg_dump runs.
 storagebox_backup_databases:
   - { name: authentik, container: authentik-postgres, user: authentik, db: authentik }

@@ -127,6 +127,18 @@ PY
     echo "saved this node's tailscale identity"
   fi
 {% endif %}
+{% if storagebox_backup_github_runner | bool %}
+  # The GitHub runner's registration (roles/github_runner: <dir>/<name>/config — .runner,
+  # .credentials, RSA key; owner uid 1001 kept in the tar). roles/box_restore
+  # (github_runner:RESTORE) puts it back, so the rebuilt server is the SAME runner and needs no
+  # new token — unless GitHub removed the runner meanwhile (offline for more than 14 days).
+  GR="{{ github_runner_dir | default('/opt/github-runner') }}"
+  if [ -d "$GR" ] && ls "$GR"/*/config/.runner >/dev/null 2>&1; then
+    (umask 077; find "$GR" -mindepth 2 -maxdepth 2 -type d -name config -printf '%P\n' \
+       | tar -C "$GR" -cf "$dir/github-runner.tar" -T -)
+    echo "saved the GitHub runner registration ($(ls "$GR"/*/config/.runner | wc -l) runner(s))"
+  fi
+{% endif %}
   "${RCLONE[@]}" copy "$dir" "$REMOTE/db-dumps/$stamp" --transfers 4
   "${RCLONE[@]}" check "$dir" "$REMOTE/db-dumps/$stamp" --one-way 2>&1 | tail -1
   # only now, with the new set safely on the box, drop the sets the windows no longer need

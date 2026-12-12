@@ -232,6 +232,51 @@
         - not (_br_hs_restored | default(false) | bool)
         - vpn_is_controller | default(true) | bool
 
+    # ---- GitHub runner: its registration back BEFORE roles/github_runner runs (next in the play) —
+    # the role then finds .runner and registers nothing; the rebuilt server is the same runner.
+    # If GitHub removed the runner meanwhile (offline > 14 days), the container logs the refusal:
+    # delete the config folder and run with a new token (roles/github_runner/README.md).
+    - name: GitHub runner — registration from the dump set
+      when: "'github_runner' in _br_restore"
+      vars:
+        _br_gr_dir: "{{ github_runner_dir | default('/opt/github-runner') }}"
+      block:
+        - name: GitHub runner — registered here already?
+          ansible.builtin.stat:
+            path: "{{ _br_gr_dir }}/{{ item.name }}/config/.runner"
+          loop: "{{ github_runners }}"
+          loop_control: { label: "{{ item.name }}" }
+          register: _br_gr_have
+
+        - name: GitHub runner — refuse to replace an existing registration (a rebuilt server has none)
+          ansible.builtin.assert:
+            that: (_br_gr_have.results | selectattr('stat.exists') | list | length == 0) or (restore_force | bool)
+            fail_msg: >-
+              Registered here already: {{ _br_gr_have.results | selectattr('stat.exists') | map(attribute='item.name') | list }}
+              — replacing it on purpose: -e restore_force=true.
+
+        - name: GitHub runner — base folder
+          ansible.builtin.file:
+            path: "{{ _br_gr_dir }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+
+        # owner (uid 1001) and modes come out of the tar; only this host's runners are taken
+        - name: GitHub runner — registration files back
+          ansible.builtin.unarchive:
+            src: "{{ box_restore_work_dir }}/{{ _br_set }}/github-runner.tar"
+            dest: "{{ _br_gr_dir }}"
+            remote_src: true
+            include: "{{ github_runners | map(attribute='name') | map('regex_replace', '$', '/config') | list }}"
+
+        - name: GitHub runner — restored once on this host
+          ansible.builtin.copy:
+            dest: "{{ box_restore_state_dir }}/github_runner.done"
+            content: "{{ {'set': _br_set, 'time': now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ')} | to_nice_json }}\n"
+            mode: "0644"
+
     - name: Headscale — restored once on this host
       ansible.builtin.copy:
         dest: "{{ box_restore_state_dir }}/headscale.done"
