@@ -96,6 +96,36 @@
       changed_when: false
       failed_when: _br_files.rc != 0 or (_br_set | length == 0)
 
+    # Identity files act in the name of the host that wrote the set: its tailscaled.state logs
+    # in as its VPN node, github-runner.tar takes over its runner (deployments would land here),
+    # ssh-host-keys.tar answers as it. Another host restoring this host's data (the drill: PROD's
+    # set on DEV) gets its data, never its identity — unless the operator names the old host
+    # (-e restore_identity_from=<inventory_hostname of the set>: a replacement server).
+    - name: Whose set is it?
+      ansible.builtin.command:
+        argv: "{{ _br_rclone + ['cat', _br_backup ~ '/' ~ _br_sets_dir ~ '/' ~ _br_set ~ '/set-host'] }}"
+      register: _br_set_host_raw
+      changed_when: false
+      failed_when: false
+      when: "'set-host' in _br_files.stdout_lines"
+
+    - name: Identity only from this host's own set
+      ansible.builtin.assert:
+        that:
+          - (_br_identity | length == 0)
+            or (_br_set_host == inventory_hostname)
+            or (_br_set_host | length > 0 and _br_set_host == restore_identity_from | default(''))
+        fail_msg: >-
+          {{ _br_identity | join(', ') }}:RESTORE would make {{ inventory_hostname }} act as
+          '{{ _br_set_host if _br_set_host | length > 0 else 'an unknown host — the set predates the host marker' }}'
+          (set {{ _br_set }}). Restore its data without its identity (leave these apps out), or,
+          for a replacement server of that host: -e restore_identity_from={{ _br_set_host if _br_set_host | length > 0 else '<host>' }}.
+          A set without marker: pick a newer one (restore_dump_set) or make one
+          (storagebox-backup dumps --force on the old host).
+      vars:
+        _br_identity: "{{ _br_restore | select('in', ['headscale', 'github_runner', 'ssh_host_keys']) | list }}"
+        _br_set_host: "{{ (_br_set_host_raw.stdout | default('')) | trim }}"
+
     # headscale: a set with headscale.sqlite carries the whole VPN state (+ noise key,
     # tailscaled.state); an older set only the policy
     - name: Does the set carry the headscale state?
@@ -118,7 +148,7 @@
       ansible.builtin.debug:
         msg: >-
           {{ _br_modes.items() | map('join', ':') | join(', ') }} — box folder
-          '{{ storagebox_root_path }}', dump set {{ _br_set }}{{ ' (+ Nextcloud config values)' if 'nextcloud-config.json' in _br_files.stdout_lines else '' }}{{
+          '{{ storagebox_root_path }}', dump set {{ _br_set }}{{ (' written by ' ~ (_br_set_host_raw.stdout | trim)) if (_br_set_host_raw.stdout is defined) else '' }}{{ ' (+ Nextcloud config values)' if 'nextcloud-config.json' in _br_files.stdout_lines else '' }}{{
           ' (+ headscale state: control server + node identity)' if (_br_hs_state | bool) else (' (+ headscale policy only — older set)' if 'headscale' in _br_restore else '') }}{{
           ' (+ GitHub runner registration)' if 'github_runner' in _br_restore else '' }}{{
           ' (+ SSH host keys)' if 'ssh_host_keys' in _br_restore else '' }}.

@@ -38,6 +38,11 @@
 #                       the fresh install's, sshd restarted — the SAME identity towards every
 #                       client; a client that accepted the fresh key: ssh-keygen -R <host>
 # restore_dump_set  YYYYmmdd-HHMMSS of a dump set on the box; empty = the newest
+# restore_identity_from  the identity apps (headscale, github_runner, ssh_host_keys) are put back
+#                   only from this host's own set (file set-host in the set): another host with
+#                   this host's data would otherwise act in its name (its VPN node, its runner, its
+#                   SSH identity). A replacement server with a new inventory name names the old
+#                   host here to take its identity over on purpose.
 #
 # Nothing on the box is deleted or overwritten: old folders are renamed aside
 # (<folder>.before-fresh-<stamp>) or used in place. In every rebuild backup/restore-sets is renamed
@@ -58,6 +63,7 @@ restore_apps: ""
 restore_confirm: ""
 restore_force: false
 restore_dump_set: ""
+restore_identity_from: ""
 restore_immich_reimport_orphans: true
 
 box_restore_state_dir: /var/lib/box-restore

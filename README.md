@@ -369,6 +369,10 @@ ansible-playbook playbooks/server-all.yml --limit <host> \
 - Extra local block storage (`btrfs_extra_devices`, host_vars) joins the root btrfs. After a
   reinstall of the system disk it carries the rest of the OLD filesystem — recognised (its partner
   is missing) and wiped + added again automatically; anything else on it stops the run.
+- **Identity stays with its host:** `headscale`, `github_runner` and `ssh_host_keys` are put back
+  only from the host's own set (file `set-host` in every set). A host restoring another host's
+  data gets the data, never its VPN node, runner or SSH identity — a replacement server with a
+  new inventory name takes them over on purpose with `-e restore_identity_from=<old host>`.
 - **Testing it with another host's state** (e.g. PROD's on DEV): copy that host's folder into
   this host's folder on the box first — encrypted bytes, one key pair for the whole box —
   then restore as usual, the same path as a real disaster recovery:

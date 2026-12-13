@@ -82,6 +82,10 @@ dumps() {
   stamp=$(date +%Y%m%d-%H%M%S); dir="$WORK/$stamp"
   mkdir -p "$dir"; chmod 700 "$WORK" "$dir"
   trap 'rm -rf "$dir"' RETURN
+  # Whose set this is: roles/box_restore puts the identity files (VPN node, runner, SSH host
+  # keys) back only on this host — restored on another host (a test with this host's data)
+  # they would act in this host's name.
+  echo "{{ inventory_hostname }}" > "$dir/set-host"
   for entry in "${DATABASES[@]}"; do
     IFS='|' read -r name ctr user db <<<"$entry"
     docker exec "$ctr" pg_dump -U "$user" -Fc "$db" > "$dir/$name.dump"
