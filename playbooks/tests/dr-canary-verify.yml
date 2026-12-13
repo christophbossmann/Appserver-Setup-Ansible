@@ -1,0 +1,287 @@
+---
+# dr-canary.yml, -e canary=verify: look every planted item up again and compare.
+# Each check appends {check, ok, detail} to _cv; the play fails at the end if one is not ok.
+- name: Verify — the record of the seed
+  ansible.builtin.set_fact:
+    _c: "{{ lookup('file', canary_file) | from_json }}"
+    _cv: []
+  no_log: true
+
+- name: Verify — the record belongs to this host
+  ansible.builtin.assert:
+    that: _c.host == inventory_hostname
+    fail_msg: "{{ canary_file }} was seeded on {{ _c.host }}, not on {{ inventory_hostname }}"
+
+- name: Verify — download dir
+  ansible.builtin.file:
+    path: "{{ canary_work }}/got"
+    state: directory
+    mode: "0700"
+
+# ---- immich ---------------------------------------------------------------------------------
+- name: Verify — Immich
+  when: "'immich' in _c"
+  block:
+    - name: Immich — log in as the local admin
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/auth/login"
+        method: POST
+        body_format: json
+        body: { email: "{{ immich_admin_email }}", password: "{{ vault_immich_admin_password }}" }
+        status_code: [201]
+      register: _cv_im_login
+      no_log: true
+
+    - name: Immich — each asset as the server knows it now
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/assets/{{ item.id }}"
+        headers: { Authorization: "Bearer {{ _cv_im_login.json.accessToken }}" }
+        status_code: [200, 404]
+      loop: "{{ _c.immich.assets }}"
+      loop_control: { label: "{{ item.file }}" }
+      register: _cv_im_get
+      no_log: true
+
+    - name: Immich — each original, downloaded again
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/assets/{{ item.id }}/original"
+        headers: { Authorization: "Bearer {{ _cv_im_login.json.accessToken }}" }
+        dest: "{{ canary_work }}/got/{{ item.file }}"
+        status_code: [200, 404]
+      loop: "{{ _c.immich.assets }}"
+      loop_control: { label: "{{ item.file }}" }
+      register: _cv_im_dl
+      no_log: true
+
+    - name: Immich — their checksums
+      ansible.builtin.stat:
+        path: "{{ canary_work }}/got/{{ item.file }}"
+        checksum_algorithm: sha256
+      loop: "{{ _c.immich.assets }}"
+      loop_control: { label: "{{ item.file }}" }
+      register: _cv_im_sha
+
+    - name: Immich — a thumbnail for each (the mirror on the box, or regenerated)
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/assets/{{ item.id }}/thumbnail"
+        headers: { Authorization: "Bearer {{ _cv_im_login.json.accessToken }}" }
+        dest: "{{ canary_work }}/got/{{ item.file }}.thumb"
+        status_code: [200, 404]
+      loop: "{{ _c.immich.assets }}"
+      loop_control: { label: "{{ item.file }}" }
+      register: _cv_im_th
+      no_log: true
+
+    - name: Immich — the album
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/albums/{{ _c.immich.album.id }}"
+        headers: { Authorization: "Bearer {{ _cv_im_login.json.accessToken }}" }
+        status_code: [200, 404]
+      register: _cv_im_album
+      no_log: true
+
+    - name: Immich — library size
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/server/statistics"
+        headers: { Authorization: "Bearer {{ _cv_im_login.json.accessToken }}" }
+      register: _cv_im_stats
+      no_log: true
+
+    - name: Immich — results
+      ansible.builtin.set_fact:
+        _cv: >-
+          {{ _cv
+             + [{'check': 'immich asset ' ~ item.0.file ~ ' known', 'ok': item.1.status == 200,
+                 'detail': 'HTTP ' ~ item.1.status}]
+             + [{'check': 'immich asset ' ~ item.0.file ~ ' checksum', 'ok': item.1.status == 200 and item.1.json.checksum == item.0.checksum,
+                 'detail': (item.1.json.checksum | default('-')) ~ ' vs ' ~ item.0.checksum}]
+             + [{'check': 'immich original ' ~ item.0.file ~ ' bytes', 'ok': item.2.status == 200 and (item.3.stat.checksum | default('')) == item.0.sha256,
+                 'detail': 'sha256 ' ~ (item.3.stat.checksum | default('-'))[:16] ~ ' vs ' ~ item.0.sha256[:16]}]
+             + [{'check': 'immich thumbnail ' ~ item.0.file, 'ok': item.4.status == 200,
+                 'detail': 'HTTP ' ~ item.4.status}] }}
+      loop: "{{ _c.immich.assets | zip(_cv_im_get.results, _cv_im_dl.results, _cv_im_sha.results, _cv_im_th.results) | list }}"
+      loop_control: { label: "{{ item.0.file }}" }
+
+    - name: Immich — results (album, flags, size)
+      ansible.builtin.set_fact:
+        _cv: >-
+          {{ _cv
+             + [{'check': 'immich album ' ~ _c.immich.album.name, 'ok': _cv_im_album.status == 200 and _cv_im_album.json.albumName == _c.immich.album.name and (_cv_im_album.json.assetCount | int) == (_c.immich.assets | length),
+                 'detail': 'HTTP ' ~ _cv_im_album.status ~ ', ' ~ (_cv_im_album.json.assetCount | default('-')) ~ ' of ' ~ (_c.immich.assets | length) ~ ' assets'}]
+             + [{'check': 'immich favourite flag', 'ok': (_fav.json.isFavorite | default(false)) | bool,
+                 'detail': 'isFavorite=' ~ (_fav.json.isFavorite | default('-'))}]
+             + [{'check': 'immich description', 'ok': (_desc.json.exifInfo.description | default('')) == _c.immich.described.description,
+                 'detail': (_desc.json.exifInfo.description | default('-'))}]
+             + [{'check': 'immich archived flag', 'ok': (_arch.json.visibility | default('')) == 'archive' or (_arch.json.isArchived | default(false)) | bool,
+                 'detail': 'visibility=' ~ (_arch.json.visibility | default('-')) ~ ' isArchived=' ~ (_arch.json.isArchived | default('-'))}]
+             + [{'check': 'immich library not smaller', 'ok': (_cv_im_stats.json.photos | int) >= (_c.immich.photos | int) and (_cv_im_stats.json.videos | int) >= (_c.immich.videos | int),
+                 'detail': _cv_im_stats.json.photos ~ '/' ~ _cv_im_stats.json.videos ~ ' photos/videos, seeded at ' ~ _c.immich.photos ~ '/' ~ _c.immich.videos}] }}
+      vars:
+        _fav: "{{ _cv_im_get.results | selectattr('item.id', 'equalto', _c.immich.favorite) | first }}"
+        _desc: "{{ _cv_im_get.results | selectattr('item.id', 'equalto', _c.immich.described.id) | first }}"
+        _arch: "{{ _cv_im_get.results | selectattr('item.id', 'equalto', _c.immich.archived) | first }}"
+
+# ---- nextcloud ------------------------------------------------------------------------------
+- name: Verify — Nextcloud
+  when: "'nextcloud' in _c"
+  block:
+    - name: Nextcloud — login with the password (passwordsalt) and with the app password (secret)
+      ansible.builtin.uri:
+        url: "{{ _nc }}/ocs/v2.php/cloud/user?format=json"
+        headers: { Host: "{{ _nc_host }}", OCS-APIRequest: "true" }
+        url_username: "{{ _c.nextcloud.user }}"
+        url_password: "{{ item.pw }}"
+        force_basic_auth: true
+        status_code: [200, 401]
+      loop:
+        - { what: password, pw: "{{ _c.nextcloud.password }}" }
+        - { what: app password, pw: "{{ _c.nextcloud.app_password }}" }
+      loop_control: { label: "{{ item.what }}" }
+      register: _cv_nc_login
+      no_log: true
+
+    - name: Nextcloud — the files, downloaded again
+      ansible.builtin.uri:
+        url: "{{ _nc }}/remote.php/dav/files/{{ _c.nextcloud.user }}/DR-Canary/{{ item.name }}"
+        headers: { Host: "{{ _nc_host }}" }
+        url_username: "{{ _c.nextcloud.user }}"
+        url_password: "{{ _c.nextcloud.app_password }}"
+        force_basic_auth: true
+        dest: "{{ canary_work }}/got/{{ item.name }}"
+        status_code: [200, 404]
+      loop: "{{ _c.nextcloud.files }}"
+      loop_control: { label: "{{ item.name }}" }
+      register: _cv_nc_dl
+      no_log: true
+
+    - name: Nextcloud — their checksums
+      ansible.builtin.stat:
+        path: "{{ canary_work }}/got/{{ item.name }}"
+        checksum_algorithm: sha256
+      loop: "{{ _c.nextcloud.files }}"
+      loop_control: { label: "{{ item.name }}" }
+      register: _cv_nc_sha
+
+    - name: Nextcloud — the public share link, without login
+      ansible.builtin.uri:
+        url: "{{ _nc }}/index.php/s/{{ _c.nextcloud.share_token }}/download"
+        headers: { Host: "{{ _nc_host }}" }
+        dest: "{{ canary_work }}/got/share.bin"
+        status_code: [200, 404]
+      register: _cv_nc_share
+      no_log: true
+
+    - name: Nextcloud — the shared file's checksum
+      ansible.builtin.stat:
+        path: "{{ canary_work }}/got/share.bin"
+        checksum_algorithm: sha256
+      register: _cv_nc_share_sha
+
+    - name: Nextcloud — the calendar event and the contact
+      ansible.builtin.uri:
+        url: "{{ _nc }}/remote.php/dav/{{ item }}"
+        headers: { Host: "{{ _nc_host }}" }
+        url_username: "{{ _c.nextcloud.user }}"
+        url_password: "{{ _c.nextcloud.app_password }}"
+        force_basic_auth: true
+        return_content: true
+        status_code: [200, 404]
+      loop:
+        - "calendars/{{ _c.nextcloud.user }}/dr-canary/{{ _c.nextcloud.event }}.ics"
+        - "addressbooks/users/{{ _c.nextcloud.user }}/dr-canary/{{ _c.nextcloud.contact }}.vcf"
+      register: _cv_nc_dav
+      no_log: true
+
+    - name: Nextcloud — results
+      ansible.builtin.set_fact:
+        _cv: >-
+          {{ _cv
+             + [{'check': 'nextcloud login with password (passwordsalt)', 'ok': _cv_nc_login.results[0].status == 200, 'detail': 'HTTP ' ~ _cv_nc_login.results[0].status}]
+             + [{'check': 'nextcloud login with app password (secret)', 'ok': _cv_nc_login.results[1].status == 200, 'detail': 'HTTP ' ~ _cv_nc_login.results[1].status}]
+             + [{'check': 'nextcloud share link', 'ok': _cv_nc_share.status == 200 and (_cv_nc_share_sha.stat.checksum | default('')) == _c.nextcloud.files[0].sha256,
+                 'detail': 'HTTP ' ~ _cv_nc_share.status ~ ', sha256 ' ~ (_cv_nc_share_sha.stat.checksum | default('-'))[:16]}]
+             + [{'check': 'nextcloud calendar event', 'ok': _cv_nc_dav.results[0].status == 200 and ('UID:' ~ _c.nextcloud.event) in (_cv_nc_dav.results[0].content | default('')),
+                 'detail': 'HTTP ' ~ _cv_nc_dav.results[0].status}]
+             + [{'check': 'nextcloud contact', 'ok': _cv_nc_dav.results[1].status == 200 and ('UID:' ~ _c.nextcloud.contact) in (_cv_nc_dav.results[1].content | default('')),
+                 'detail': 'HTTP ' ~ _cv_nc_dav.results[1].status}] }}
+
+    - name: Nextcloud — results (files)
+      ansible.builtin.set_fact:
+        _cv: >-
+          {{ _cv + [{'check': 'nextcloud file ' ~ item.0.name, 'ok': item.1.status == 200 and (item.2.stat.checksum | default('')) == item.0.sha256,
+                     'detail': 'HTTP ' ~ item.1.status ~ ', sha256 ' ~ (item.2.stat.checksum | default('-'))[:16] ~ ' vs ' ~ item.0.sha256[:16]}] }}
+      loop: "{{ _c.nextcloud.files | zip(_cv_nc_dl.results, _cv_nc_sha.results) | list }}"
+      loop_control: { label: "{{ item.0.name }}" }
+
+# ---- authentik ------------------------------------------------------------------------------
+- name: Verify — Authentik
+  when: "'authentik' in _c"
+  block:
+    - name: Authentik — the canary user
+      ansible.builtin.uri:
+        url: "{{ _ak }}/api/v3/core/users/?username={{ _c.authentik.user }}"
+        headers: { Authorization: "Bearer {{ vault_authentik_bootstrap_token }}" }
+      register: _cv_ak
+      no_log: true
+
+    - name: Authentik — results
+      ansible.builtin.set_fact:
+        _cv: >-
+          {{ _cv
+             + [{'check': 'authentik user ' ~ _c.authentik.user, 'ok': _u is not none and _u.uuid == _c.authentik.uuid,
+                 'detail': 'uuid ' ~ (_u.uuid if _u is not none else '-') ~ ' vs ' ~ _c.authentik.uuid}]
+             + [{'check': 'authentik marker attribute', 'ok': _u is not none and (_u.attributes.dr_canary | default('')) == _c.authentik.attribute,
+                 'detail': (_u.attributes.dr_canary | default('-')) if _u is not none else '-'}]
+             + [{'check': 'authentik group ' ~ _c.authentik.group, 'ok': _u is not none and _c.authentik.group in (_u.groups_obj | default([]) | map(attribute='name') | list),
+                 'detail': ((_u.groups_obj | default([]) | map(attribute='name') | join(', ')) if _u is not none else '-')}] }}
+      vars:
+        _u: "{{ (_cv_ak.json.results | default([]) | selectattr('username', 'equalto', _c.authentik.user) | list | first) | default(none) }}"
+
+# ---- headscale ------------------------------------------------------------------------------
+- name: Verify — Headscale
+  when: "'headscale' in _c"
+  block:
+    - name: Headscale — users and the canary's pre-auth keys
+      ansible.builtin.shell: |
+        set -euo pipefail
+        docker exec headscale headscale users list -o json | python3 -c 'import json,sys; print(",".join(u["id"] + "=" + u["name"] for u in (json.load(sys.stdin) or [])))'
+        docker exec headscale headscale preauthkeys list --user {{ _c.headscale.user_id }} -o json 2>/dev/null | python3 -c 'import json,sys; print(",".join(k["id"] for k in (json.load(sys.stdin) or [])))' || echo ""
+      args: { executable: /bin/bash }
+      register: _cv_hs
+      changed_when: false
+      failed_when: false
+
+    - name: Headscale — results
+      ansible.builtin.set_fact:
+        _cv: >-
+          {{ _cv
+             + [{'check': 'headscale user ' ~ _c.headscale.user, 'ok': (_c.headscale.user_id ~ '=' ~ _c.headscale.user) in (_cv_hs.stdout_lines[0] | default('')).split(','),
+                 'detail': _cv_hs.stdout_lines[0] | default('-')}]
+             + [{'check': 'headscale pre-auth key', 'ok': _c.headscale.preauthkey_id in (_cv_hs.stdout_lines[1] | default('')).split(','),
+                 'detail': 'key ids ' ~ (_cv_hs.stdout_lines[1] | default('-'))}] }}
+
+# ---- sshd + verdict --------------------------------------------------------------------------
+- name: Verify — the host's SSH identity
+  ansible.builtin.shell: shopt -s nullglob; for k in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf "$k" | awk '{print $2}'; done | sort
+  args: { executable: /bin/bash }
+  register: _cv_ssh
+  changed_when: false
+
+- name: Verify — results (sshd)
+  ansible.builtin.set_fact:
+    _cv: >-
+      {{ _cv + [{'check': 'ssh host keys', 'ok': _cv_ssh.stdout_lines == _c.ssh_host_keys,
+                 'detail': (_cv_ssh.stdout_lines | length) ~ ' keys, ' ~ (_cv_ssh.stdout_lines | intersect(_c.ssh_host_keys) | length) ~ ' as seeded'}] }}
+
+- name: Verify — every check
+  ansible.builtin.debug:
+    msg: "{{ _lines | from_json }}"
+  vars:
+    _lines: >-
+      [{% for r in _cv %}"{{ 'OK  ' if r.ok else 'FAIL' }} {{ r.check }} — {{ r.detail }}"{{ ',' if not loop.last }}{% endfor %}]
+
+- name: Verify — verdict
+  ansible.builtin.assert:
+    that: _cv | rejectattr('ok') | list | length == 0
+    fail_msg: "{{ _cv | rejectattr('ok') | list | length }} of {{ _cv | length }} canary checks FAILED on {{ inventory_hostname }} (seeded {{ _c.seeded }})"
+    success_msg: "All {{ _cv | length }} canary checks passed on {{ inventory_hostname }} (seeded {{ _c.seeded }})"

@@ -1,0 +1,395 @@
+---
+# dr-canary.yml, -e canary=seed: plant the data set, record it on the controller.
+- name: Seed — an earlier canary of this host?
+  ansible.builtin.stat:
+    path: "{{ canary_file }}"
+  register: _cs_old
+  delegate_to: localhost
+  become: false
+
+- name: Seed — refuse to forget it
+  ansible.builtin.assert:
+    that: (not _cs_old.stat.exists) or (canary_force | bool)
+    fail_msg: >-
+      {{ canary_file }} exists — the canary of an earlier seed. Verify it first (-e canary=verify)
+      or replant on purpose with -e canary_force=true (the old items stay in the apps).
+
+- name: Seed — one random marker for this canary
+  ansible.builtin.set_fact:
+    _cs_rand: "{{ lookup('password', '/dev/null chars=ascii_lowercase,digits length=10') }}"
+    _cs_pw: "{{ lookup('password', '/dev/null chars=ascii_letters,digits length=24') }}"
+    _cs_stamp: "{{ lookup('pipe', 'date -u +%Y%m%dT%H%M%SZ') }}"
+    _cs: {}
+  no_log: true
+
+# ---- immich ---------------------------------------------------------------------------------
+- name: Seed — Immich
+  when: _has_immich | bool
+  block:
+    - name: Immich — log in as the local admin
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/auth/login"
+        method: POST
+        body_format: json
+        body: { email: "{{ immich_admin_email }}", password: "{{ vault_immich_admin_password }}" }
+        status_code: [201]
+      register: _cs_im_login
+      no_log: true
+
+    - name: Immich — 3 generated photos (random noise, PNG) in the scratch dir
+      ansible.builtin.shell: |
+        set -euo pipefail
+        mkdir -p {{ canary_work }}/immich && cd {{ canary_work }}/immich
+        python3 - <<'PY'
+        import os, struct, zlib
+        def png(path, w, h):
+            raw = b''.join(b'\x00' + os.urandom(w * 3) for _ in range(h))
+            def chunk(t, d): return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
+            with open(path, 'wb') as f:
+                f.write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
+                        + chunk(b'IDAT', zlib.compress(raw, 6)) + chunk(b'IEND', b''))
+        for i in (1, 2, 3): png('canary-%d.png' % i, 320 + 40 * i, 240)
+        PY
+        # a short test-pattern video through the ffmpeg the immich-server image carries
+        if docker exec immich-server ffmpeg -loglevel error -y -f lavfi -i testsrc=duration=2:size=320x240:rate=10 -pix_fmt yuv420p /tmp/canary-4.mp4 \
+           && docker cp immich-server:/tmp/canary-4.mp4 canary-4.mp4; then
+          docker exec immich-server rm -f /tmp/canary-4.mp4
+        else
+          echo "no video (ffmpeg in immich-server failed)" >&2
+        fi
+        ls -1 canary-*
+      args: { executable: /bin/bash }
+      register: _cs_im_files
+      changed_when: true
+
+    - name: Immich — checksums of the generated files
+      ansible.builtin.stat:
+        path: "{{ canary_work }}/immich/{{ item }}"
+        checksum_algorithm: sha256
+      loop: "{{ _cs_im_files.stdout_lines }}"
+      register: _cs_im_sha
+
+    - name: Immich — upload
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/assets"
+        method: POST
+        headers: { Authorization: "Bearer {{ _cs_im_login.json.accessToken }}" }
+        body_format: form-multipart
+        body:
+          assetData:
+            filename: "{{ canary_work }}/immich/{{ item }}"
+            mime_type: "{{ 'video/mp4' if item.endswith('.mp4') else 'image/png' }}"
+          deviceAssetId: "dr-canary-{{ _cs_rand }}-{{ item }}"
+          deviceId: "dr-canary"
+          fileCreatedAt: "{{ '%Y-%m-%dT%H:%M:%S.000Z' | strftime }}"
+          fileModifiedAt: "{{ '%Y-%m-%dT%H:%M:%S.000Z' | strftime }}"
+        status_code: [200, 201]
+      loop: "{{ _cs_im_files.stdout_lines }}"
+      register: _cs_im_up
+      no_log: true
+
+    - name: Immich — album
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/albums"
+        method: POST
+        headers: { Authorization: "Bearer {{ _cs_im_login.json.accessToken }}" }
+        body_format: json
+        body:
+          albumName: "DR-Canary {{ _cs_stamp }}"
+          description: "DR drill canary {{ _cs_rand }} — delete after the drill"
+          assetIds: "{{ _cs_im_up.results | map(attribute='json.id') | list }}"
+        status_code: [201]
+      register: _cs_im_album
+      no_log: true
+
+    - name: Immich — the first photo a favourite, the second with a description
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/assets/{{ item.id }}"
+        method: PUT
+        headers: { Authorization: "Bearer {{ _cs_im_login.json.accessToken }}" }
+        body_format: json
+        body: "{{ item.body }}"
+        status_code: [200]
+      loop:
+        - { id: "{{ _cs_im_up.results[0].json.id }}", body: { isFavorite: true } }
+        - { id: "{{ _cs_im_up.results[1].json.id }}", body: { description: "canary {{ _cs_rand }}" } }
+      loop_control: { label: "{{ item.body }}" }
+      no_log: true
+
+    - name: Immich — the third photo archived (the visibility API)
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/assets/{{ _cs_im_up.results[2].json.id }}"
+        method: PUT
+        headers: { Authorization: "Bearer {{ _cs_im_login.json.accessToken }}" }
+        body_format: json
+        body: { visibility: archive }
+        status_code: [200, 400]
+      register: _cs_im_arch
+      no_log: true
+
+    - name: Immich — the third photo archived (older server, the isArchived flag)
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/assets/{{ _cs_im_up.results[2].json.id }}"
+        method: PUT
+        headers: { Authorization: "Bearer {{ _cs_im_login.json.accessToken }}" }
+        body_format: json
+        body: { isArchived: true }
+        status_code: [200]
+      when: _cs_im_arch.status == 400
+      no_log: true
+
+    - name: Immich — what the server stores for each asset
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/assets/{{ item.json.id }}"
+        headers: { Authorization: "Bearer {{ _cs_im_login.json.accessToken }}" }
+      loop: "{{ _cs_im_up.results }}"
+      loop_control: { label: "{{ item.item }}" }
+      register: _cs_im_get
+      no_log: true
+
+    - name: Immich — library size now (the restore must not come back smaller)
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/server/statistics"
+        headers: { Authorization: "Bearer {{ _cs_im_login.json.accessToken }}" }
+      register: _cs_im_stats
+      no_log: true
+
+    - name: Immich — record
+      ansible.builtin.set_fact:
+        _cs: >-
+          {{ _cs | combine({'immich': {
+               'album': {'id': _cs_im_album.json.id, 'name': _cs_im_album.json.albumName},
+               'assets': _cs_im_assets,
+               'favorite': _cs_im_up.results[0].json.id,
+               'described': {'id': _cs_im_up.results[1].json.id, 'description': 'canary ' ~ _cs_rand},
+               'archived': _cs_im_up.results[2].json.id,
+               'photos': _cs_im_stats.json.photos, 'videos': _cs_im_stats.json.videos }}) }}
+      vars:
+        # one record per uploaded file: Immich's id and checksum (base64 sha1) + our sha256
+        _cs_im_assets: "{{ _cs_im_assets_json | from_json }}"
+        _cs_im_assets_json: >-
+          [{% for r in _cs_im_up.results %}{"id": "{{ r.json.id }}", "file": "{{ r.item }}",
+           "sha256": "{{ _cs_im_sha.results[loop.index0].stat.checksum }}",
+           "checksum": "{{ _cs_im_get.results[loop.index0].json.checksum }}"}{{ ',' if not loop.last }}{% endfor %}]
+
+# ---- nextcloud ------------------------------------------------------------------------------
+- name: Seed — Nextcloud
+  when: _has_nextcloud | bool
+  block:
+    - name: Nextcloud — the canary user (password = passwordsalt test), calendar, address book
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if ! docker exec -u www-data nextcloud php occ user:info {{ canary_user }} >/dev/null 2>&1; then
+          docker exec -u www-data -e OC_PASS='{{ _cs_pw }}' nextcloud php occ user:add --password-from-env --display-name 'DR Canary' {{ canary_user }} >/dev/null
+        else
+          docker exec -u www-data -e OC_PASS='{{ _cs_pw }}' nextcloud php occ user:resetpassword --password-from-env {{ canary_user }} >/dev/null
+        fi
+        docker exec -u www-data nextcloud php occ dav:create-calendar {{ canary_user }} dr-canary >/dev/null 2>&1 || true
+        docker exec -u www-data nextcloud php occ dav:create-addressbook {{ canary_user }} dr-canary >/dev/null 2>&1 || true
+        # an app password = an auth token encrypted with the config.php value secret
+        docker exec -u www-data nextcloud php occ user:add-app-password {{ canary_user }} -n 2>&1 | grep -oE '[A-Za-z0-9]{40,}' | tail -1
+      args: { executable: /bin/bash }
+      register: _cs_nc_user
+      changed_when: true
+      no_log: true
+
+    - name: Nextcloud — 3 files of random bytes
+      ansible.builtin.shell: |
+        set -euo pipefail
+        mkdir -p {{ canary_work }}/nextcloud && cd {{ canary_work }}/nextcloud
+        head -c 65536 /dev/urandom > canary-small.bin
+        head -c 700000 /dev/urandom > canary-medium.bin
+        head -c 3000000 /dev/urandom > canary-large.bin
+        ls -1 canary-*
+      args: { executable: /bin/bash }
+      register: _cs_nc_files
+      changed_when: true
+
+    - name: Nextcloud — their checksums
+      ansible.builtin.stat:
+        path: "{{ canary_work }}/nextcloud/{{ item }}"
+        checksum_algorithm: sha256
+      loop: "{{ _cs_nc_files.stdout_lines }}"
+      register: _cs_nc_sha
+
+    - name: Nextcloud — folder DR-Canary
+      ansible.builtin.uri:
+        url: "{{ _nc }}/remote.php/dav/files/{{ canary_user }}/DR-Canary"
+        method: MKCOL
+        headers: { Host: "{{ _nc_host }}" }
+        url_username: "{{ canary_user }}"
+        url_password: "{{ _cs_nc_user.stdout_lines | last }}"
+        force_basic_auth: true
+        status_code: [201, 405]
+      no_log: true
+
+    - name: Nextcloud — upload
+      ansible.builtin.uri:
+        url: "{{ _nc }}/remote.php/dav/files/{{ canary_user }}/DR-Canary/{{ item }}"
+        method: PUT
+        headers: { Host: "{{ _nc_host }}" }
+        url_username: "{{ canary_user }}"
+        url_password: "{{ _cs_nc_user.stdout_lines | last }}"
+        force_basic_auth: true
+        src: "{{ canary_work }}/nextcloud/{{ item }}"
+        status_code: [201, 204]
+      loop: "{{ _cs_nc_files.stdout_lines }}"
+      no_log: true
+
+    - name: Nextcloud — a public share link for the first file
+      ansible.builtin.uri:
+        url: "{{ _nc }}/ocs/v2.php/apps/files_sharing/api/v1/shares?format=json"
+        method: POST
+        headers: { Host: "{{ _nc_host }}", OCS-APIRequest: "true" }
+        url_username: "{{ canary_user }}"
+        url_password: "{{ _cs_nc_user.stdout_lines | last }}"
+        force_basic_auth: true
+        body_format: form-urlencoded
+        body: { path: "/DR-Canary/{{ _cs_nc_files.stdout_lines[0] }}", shareType: 3 }
+        status_code: [200]
+      register: _cs_nc_share
+      no_log: true
+
+    - name: Nextcloud — a calendar event and a contact
+      ansible.builtin.uri:
+        url: "{{ _nc }}/remote.php/dav/{{ item.path }}"
+        method: PUT
+        headers: { Host: "{{ _nc_host }}", Content-Type: "{{ item.type }}" }
+        url_username: "{{ canary_user }}"
+        url_password: "{{ _cs_nc_user.stdout_lines | last }}"
+        force_basic_auth: true
+        body: "{{ item.body }}"
+        status_code: [201, 204]
+      loop:
+        - path: "calendars/{{ canary_user }}/dr-canary/canary-{{ _cs_rand }}.ics"
+          type: "text/calendar; charset=utf-8"
+          body: "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//dr-canary//EN\r\nBEGIN:VEVENT\r\nUID:canary-{{ _cs_rand }}\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=DATE:20270101\r\nDTEND;VALUE=DATE:20270102\r\nSUMMARY:DR canary {{ _cs_rand }}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        - path: "addressbooks/users/{{ canary_user }}/dr-canary/canary-{{ _cs_rand }}.vcf"
+          type: "text/vcard; charset=utf-8"
+          body: "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:canary-{{ _cs_rand }}\r\nFN:DR Canary {{ _cs_rand }}\r\nN:Canary;DR;;;\r\nEND:VCARD\r\n"
+      loop_control: { label: "{{ item.path }}" }
+      no_log: true
+
+    - name: Nextcloud — record
+      ansible.builtin.set_fact:
+        _cs: >-
+          {{ _cs | combine({'nextcloud': {
+               'user': canary_user, 'password': _cs_pw, 'app_password': _cs_nc_user.stdout_lines | last,
+               'files': _cs_nc_filelist,
+               'share_token': _cs_nc_share.json.ocs.data.token,
+               'event': 'canary-' ~ _cs_rand, 'contact': 'canary-' ~ _cs_rand, 'marker': _cs_rand }}) }}
+      vars:
+        _cs_nc_filelist: "{{ _cs_nc_filelist_json | from_json }}"
+        _cs_nc_filelist_json: >-
+          [{% for f in _cs_nc_files.stdout_lines %}{"name": "{{ f }}",
+           "sha256": "{{ _cs_nc_sha.results[loop.index0].stat.checksum }}"}{{ ',' if not loop.last }}{% endfor %}]
+      no_log: true
+
+# ---- authentik ------------------------------------------------------------------------------
+- name: Seed — Authentik
+  when: _has_authentik | bool
+  block:
+    - name: Authentik — a group for the canary
+      ansible.builtin.uri:
+        url: "{{ _ak }}/api/v3/core/groups/"
+        method: POST
+        headers: { Authorization: "Bearer {{ vault_authentik_bootstrap_token }}" }
+        body_format: json
+        body: { name: "dr-canary-{{ _cs_rand }}", is_superuser: false }
+        status_code: [201]
+      register: _cs_ak_group
+      no_log: true
+
+    - name: Authentik — the canary user in it, with a marker attribute
+      ansible.builtin.uri:
+        url: "{{ _ak }}/api/v3/core/users/"
+        method: POST
+        headers: { Authorization: "Bearer {{ vault_authentik_bootstrap_token }}" }
+        body_format: json
+        body:
+          username: "{{ canary_user }}"
+          name: "DR Canary"
+          email: "{{ canary_user }}@canary.invalid"
+          is_active: true
+          type: internal
+          path: users
+          groups: ["{{ _cs_ak_group.json.pk }}"]
+          attributes: { dr_canary: "{{ _cs_rand }}" }
+        status_code: [201]
+      register: _cs_ak_user
+      no_log: true
+
+    - name: Authentik — its password
+      ansible.builtin.uri:
+        url: "{{ _ak }}/api/v3/core/users/{{ _cs_ak_user.json.pk }}/set_password/"
+        method: POST
+        headers: { Authorization: "Bearer {{ vault_authentik_bootstrap_token }}" }
+        body_format: json
+        body: { password: "{{ _cs_pw }}" }
+        status_code: [204]
+      no_log: true
+
+    - name: Authentik — record
+      ansible.builtin.set_fact:
+        _cs: >-
+          {{ _cs | combine({'authentik': {
+               'user': canary_user, 'uuid': _cs_ak_user.json.uuid, 'pk': _cs_ak_user.json.pk,
+               'group': _cs_ak_group.json.name, 'group_pk': _cs_ak_group.json.pk,
+               'attribute': _cs_rand, 'password': _cs_pw }}) }}
+      no_log: true
+
+# ---- headscale (controller) ------------------------------------------------------------------
+- name: Seed — Headscale
+  when: _has_headscale | bool
+  block:
+    - name: Headscale — a user and a pre-auth key
+      ansible.builtin.shell: |
+        set -euo pipefail
+        docker exec headscale headscale users create dr-canary-{{ _cs_rand }} >/dev/null
+        uid=$(docker exec headscale headscale users list -o json | python3 -c 'import json,sys; print([u["id"] for u in json.load(sys.stdin) if u["name"]=="dr-canary-{{ _cs_rand }}"][0])')
+        docker exec headscale headscale preauthkeys create --user "$uid" --expiration 720h -o json >/dev/null
+        kid=$(docker exec headscale headscale preauthkeys list --user "$uid" -o json | python3 -c 'import json,sys; print(sorted(json.load(sys.stdin), key=lambda k: int(k["id"]))[-1]["id"])')
+        echo "$uid $kid"
+      args: { executable: /bin/bash }
+      register: _cs_hs
+      changed_when: true
+
+    - name: Headscale — record
+      ansible.builtin.set_fact:
+        _cs: >-
+          {{ _cs | combine({'headscale': {
+               'user': 'dr-canary-' ~ _cs_rand, 'user_id': _cs_hs.stdout.split()[0], 'preauthkey_id': _cs_hs.stdout.split()[1] }}) }}
+
+# ---- sshd + record ---------------------------------------------------------------------------
+- name: Seed — the host's SSH identity
+  ansible.builtin.shell: shopt -s nullglob; for k in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf "$k" | awk '{print $2}'; done | sort
+  args: { executable: /bin/bash }
+  register: _cs_ssh
+  changed_when: false
+
+- name: Seed — the record on the controller
+  block:
+    - name: Seed — its folder
+      ansible.builtin.file:
+        path: "{{ canary_file | dirname }}"
+        state: directory
+        mode: "0700"
+
+    - name: Seed — write it
+      ansible.builtin.copy:
+        content: "{{ _cs | combine({'host': inventory_hostname, 'seeded': _cs_stamp, 'ssh_host_keys': _cs_ssh.stdout_lines}) | to_nice_json }}\n"
+        dest: "{{ canary_file }}"
+        mode: "0600"
+      no_log: true
+  delegate_to: localhost
+  become: false
+
+- name: Seed — planted
+  ansible.builtin.debug:
+    msg: >-
+      Canary {{ _cs_rand }} planted on {{ inventory_hostname }}:
+      {{ ('immich album "' ~ _cs.immich.album.name ~ '" with ' ~ (_cs.immich.assets | length) ~ ' assets; ') if 'immich' in _cs else '' }}{{
+      ('nextcloud user ' ~ canary_user ~ ' with ' ~ (_cs.nextcloud.files | length) ~ ' files, share, event, contact; ') if 'nextcloud' in _cs else '' }}{{
+      ('authentik user ' ~ canary_user ~ ' in group ' ~ _cs.authentik.group ~ '; ') if 'authentik' in _cs else '' }}{{
+      ('headscale user ' ~ _cs.headscale.user ~ ' + pre-auth key; ') if 'headscale' in _cs else '' }}{{ _cs_ssh.stdout_lines | length }} SSH host keys.
+      Record: {{ canary_file }}. Next: storagebox-backup dumps --force, then the rebuild, then -e canary=verify.

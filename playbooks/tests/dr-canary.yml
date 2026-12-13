@@ -1,0 +1,77 @@
+---
+# ┌──────────────────────────────────────────────────────────────────────────────┐
+# │  TEST / VERIFICATION PLAYBOOK — NOT a deploy. Never rolled out.              │
+# │  Lives under playbooks/tests/ and is NEVER included by server-all.yml.       │
+# └──────────────────────────────────────────────────────────────────────────────┘
+#
+# DR drill canary: a small, known data set in every app of a host, planted BEFORE a
+# rebuild and checked AFTER the restore from the Storage Box (roles/box_restore). Counts
+# alone ("as many assets as before") do not prove the content came back — the canary
+# does: every planted item is looked up again and compared byte for byte / value for
+# value, through the apps' own APIs (what a user would see).
+#
+#   ansible-playbook playbooks/tests/dr-canary.yml --limit <host> -e canary=seed
+#   ... storagebox-backup dumps --force, reinstall, bootstrap, server-all.yml with restore_apps ...
+#   ansible-playbook playbooks/tests/dr-canary.yml --limit <host> -e canary=verify
+#
+# seed plants (only in the apps the host runs — caddy_services):
+#   immich     album "DR-Canary" with 3 generated photos + 1 generated video (ffmpeg in the
+#              immich-server container); one favourite, one with a description, one archived
+#              -> database, originals on the box, thumbnail mirror, metadata
+#   nextcloud  user dr-canary (password + app password), folder DR-Canary with 3 files, a
+#              public share link, a calendar event, a contact
+#              -> database, files on the box, config.php values: passwordsalt (login) and
+#                 secret (app password), instanceid
+#   authentik  user dr-canary in a new group, with a password and a marker attribute
+#              -> database (login with the password is checked by hand: SSO must still work)
+#   headscale  (controller only) a user and a pre-auth key -> the control server's state
+#   sshd       the host key fingerprints -> ssh_host_keys:RESTORE
+#
+# What seed knows goes to the CONTROLLER: ~/.ansible/dr-canary/<host>.json (mode 0600 — it
+# holds the canary users' passwords). verify reads it, checks every item and exits non-zero
+# if one is missing or different. seed refuses to overwrite an existing file
+# (-e canary_force=true replants: new values, the old canary stays in the apps).
+#
+# Clean-up after the drill is by hand (the canary is ordinary data): delete the album and
+# its assets in Immich, the users in Nextcloud / Authentik / Headscale.
+- import_playbook: ../preflight-ssh-agent.yml
+
+- name: "TEST: DR canary — {{ canary | default('(set -e canary=seed|verify)') }}"
+  hosts: servers
+  become: true
+  vars:
+    canary: ""
+    canary_force: false
+    # the controller's record of what was planted
+    canary_file: "{{ lookup('env', 'HOME') }}/.ansible/dr-canary/{{ inventory_hostname }}.json"
+    # scratch on the host (generated files, downloads for the comparison)
+    canary_work: /tmp/dr-canary
+    canary_user: dr-canary
+    _svc: "{{ caddy_services | default({}) }}"
+    _has_immich: "{{ 'immich' in _svc or 'immich_int' in _svc }}"
+    _has_nextcloud: "{{ 'nextcloud' in _svc }}"
+    _has_authentik: "{{ 'authentik' in _svc }}"
+    _has_headscale: "{{ 'headscale' in _svc and (vpn_is_controller | default(true) | bool) }}"
+    _immich: "http://127.0.0.1:{{ immich_port | default(2283) }}"
+    _nc: "http://127.0.0.1:{{ nextcloud_port | default(8096) }}"
+    _nc_host: "{{ nextcloud_hostname | default('localhost') }}"
+    _ak: "http://127.0.0.1:{{ authentik_http_port | default(9000) }}"
+  tasks:
+    - name: Mode
+      ansible.builtin.assert:
+        that: canary in ['seed', 'verify']
+        fail_msg: "-e canary=seed (plant the data set) or -e canary=verify (check it after the restore)"
+
+    - name: Scratch dir on the host
+      ansible.builtin.file:
+        path: "{{ canary_work }}"
+        state: directory
+        mode: "0700"
+
+    - name: "{{ canary }}"
+      ansible.builtin.include_tasks: "dr-canary-{{ canary }}.yml"
+
+    - name: Scratch dir gone
+      ansible.builtin.file:
+        path: "{{ canary_work }}"
+        state: absent
