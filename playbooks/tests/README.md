@@ -33,8 +33,11 @@ Run a test:
 ```bash
 # DR drill on a host (e.g. DEV in the prod_setup profile): plant, rebuild, check
 ansible-playbook playbooks/tests/dr-canary.yml --limit <host> -e canary=seed
-#   ... storagebox-backup dumps --force; reinstall the OS; ./ansible-bootstrap.sh;
+#   ... storagebox-backup dumps --force; reinstall the OS;
+#   ssh-keygen -R <host/IP> (the fresh install has a new SSH host key; plain ssh and the
+#   bootstrap script honour known_hosts, ansible.cfg does not); ./ansible-bootstrap.sh;
 #   server-all.yml -e restore_apps=immich:RESTORE,nextcloud:RESTORE,authentik:RESTORE,headscale:RESTORE,ssh_host_keys:RESTORE -e restore_confirm=YES
+#   ssh-keygen -R <host/IP> again: the old host key is back, the next ssh shows the known fingerprint
 ansible-playbook playbooks/tests/dr-canary.yml --limit <host> -e canary=verify
 ansible-playbook playbooks/tests/test-backup-restore.yml --limit <host>
 ansible-playbook playbooks/tests/test-backup-restore.yml --limit <host> -e verify_only=immich

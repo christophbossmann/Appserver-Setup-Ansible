@@ -1,7 +1,8 @@
 ---
 # Backups ONTO the Storage Box (roles/storagebox must be enabled on the host): what lives
 # only on the server's disk and would otherwise be lost with it.
-# HOST-GATED: off unless storagebox_backup_enabled is set in host_vars.
+# GATED: off unless storagebox_backup_enabled is set - by the setup profile
+# (group_vars/prod_setup: every PROD-profile host backs up to its own box folder) or host_vars.
 #
 #   thumbs  the immich thumbnails/previews are mirrored to the box every night. They can be
 #           regenerated from the originals (which already live on the box), but that takes

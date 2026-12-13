@@ -51,7 +51,7 @@ The scheduled cloud backups themselves live in `roles/backup_restic` (systemd ti
 the job list (what gets dumped + which paths) is `group_vars/all/backup.yml`.
 
 Hosts with a Storage Box can additionally keep copies **on the box** without the controller
-(`roles/storagebox_backup`, host-gated by `storagebox_backup_enabled`): the immich
+(`roles/storagebox_backup`, gated by `storagebox_backup_enabled`, set by the setup profile or host_vars): the immich
 thumbnails are mirrored nightly and a `pg_dump` of each listed database is written every
 4 days (last 4 sets kept). Operate it on the host with `storagebox-backup list |
 restore-thumbs | fetch-dumps | dumps --force`.
