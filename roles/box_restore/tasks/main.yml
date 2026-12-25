@@ -9,10 +9,20 @@
 - name: Rebuild from the Storage Box — {{ box_restore_phase }}
   ansible.builtin.include_tasks: "{{ box_restore_phase }}.yml"
   vars:
-    # {app: MODE} from "immich:RESTORE,nextcloud:FRESH"
+    # {app: MODE} from "immich:RESTORE,nextcloud:FRESH"; "all:MODE" stands for every app this
+    # host has (github_runner only with github_runners), an explicit app:MODE next to it wins
+    _br_pairs: "{{ (restore_apps | string).replace(' ', '').split(',') | select | map('split', ':') | list }}"
+    _br_all_apps: "{{ ['immich', 'nextcloud', 'authentik', 'headscale', 'ssh_host_keys', 'tls'] + (['github_runner'] if (github_runners | default([]) | length > 0) else []) }}"
     _br_modes: >-
-      {{ dict((restore_apps | string).replace(' ', '').split(',') | select
-              | map('split', ':') | list) }}
+      {%- set ns = namespace(expanded=[], explicit=[]) -%}
+      {%- for p in _br_pairs -%}
+        {%- if p[0] | lower == 'all' -%}
+          {%- for a in _br_all_apps -%}{%- set ns.expanded = ns.expanded + [[a, p[1]]] -%}{%- endfor -%}
+        {%- else -%}
+          {%- set ns.explicit = ns.explicit + [p] -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {{ dict(ns.expanded + ns.explicit) }}
     _br_restore: "{{ _br_modes | dict2items | selectattr('value', 'equalto', 'RESTORE') | map(attribute='key') | list }}"
     _br_fresh: "{{ _br_modes | dict2items | selectattr('value', 'equalto', 'FRESH') | map(attribute='key') | list }}"
     _br_crypt: "{{ (storagebox_crypt_remotes | default([]) | first | default({})).name | default('') }}"

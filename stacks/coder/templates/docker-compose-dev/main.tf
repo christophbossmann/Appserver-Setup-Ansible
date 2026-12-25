@@ -7,7 +7,8 @@
 #   - its Docker data (/var/lib/docker + /var/lib/containerd: images, containers, volumes) = a
 #     host folder on its own subvolume WITHOUT snapshots, kept across stop/start; renamed aside
 #     on workspace delete
-#   - home (/home/coder) = a host folder on @dev (snapshots), as in docker-dev
+#   - home (/home/coder) = a host folder on @dev (snapshots), as in docker-dev; Claude runs in
+#     ~/work (per-folder state survives a repository change), the project is ~/work/<repo>
 #   - no database sidecar: the database comes from the project's compose file (parameter
 #     Database: postgres = $PGUSER/$PGPASSWORD + pgAdmin entry, or none)
 #   - starter project (parameters): backend FastAPI/Node, frontend JS/React+Vite, written once
@@ -97,7 +98,7 @@ data "coder_workspace_owner" "me" {}
 data "coder_parameter" "repo_url" {
   name         = "repo_url"
   display_name = "Git repository"
-  description  = "Cloned into ~/<name> on the first start (empty = none)."
+  description  = "Cloned into ~/work/<name> on the first start (empty = none); Claude runs in ~/work."
   type         = "string"
   default      = ""
   mutable      = true
@@ -338,7 +339,11 @@ locals {
   git_ref    = trimspace(data.coder_parameter.git_ref.value)
   repo_name  = local.repo_url == "" ? "" : trimsuffix(basename(local.repo_url), ".git")
   # a project folder, not the home itself: Claude Code does not remember "trust" for $HOME
-  workdir = local.repo_name == "" ? "/home/coder/work" : "/home/coder/${local.repo_name}"
+  # Claude runs in ~/work, always: its conversations, trust and memory are per folder and must
+  # survive a repository change (the workspace starts without a repository, gets one later, ...).
+  # The project (clone, git ref, starter, autostart, code-server) is ~/work/<repo>, ~/work without.
+  claude_dir = "/home/coder/work"
+  workdir    = local.repo_name == "" ? local.claude_dir : "${local.claude_dir}/${local.repo_name}"
   # workspace-internal port of the "Recordings" file listing (unlikely to clash with an app)
   recordings_port = 19333
   # "3000=public, 8080=public-sso" -> { "3000" = "public", "8080" = "public-sso" }
@@ -658,8 +663,22 @@ resource "coder_agent" "main" {
       tmux new-session -d -s recordings \
         "python3 -m http.server ${local.recordings_port} --bind 127.0.0.1 --directory $HOME/.cache/playwright-mcp"
     fi
-    # without a repo the workspace works in ~/work (Claude remembers trust per folder, not for $HOME)
-    if [ -z "${local.repo_url}" ]; then mkdir -p "${local.workdir}"; fi
+    # Claude's folder is always ~/work (its conversations, trust and memory are per folder and
+    # must survive a repository change); the project lives in ~/work/<repo>.
+    mkdir -p "${local.claude_dir}"
+    # One-time move from the layout of older template versions (project in ~/<repo>): the folder
+    # goes to ~/work/<repo>, Claude's per-folder state of ~/<repo> merges into ~/work's (sessions
+    # are independent files; --continue picks the newest). Only when the new place is still free.
+    if [ -n "${local.repo_name}" ] && [ "${local.repo_name}" != "work" ] \
+       && [ -d "$HOME/${local.repo_name}" ] && [ ! -e "${local.workdir}" ]; then
+      mv "$HOME/${local.repo_name}" "${local.workdir}"
+      echo "project moved: ~/${local.repo_name} -> ${local.workdir} (layout of this template version)"
+      old="$HOME/.claude/projects/-home-coder-${local.repo_name}"; new="$HOME/.claude/projects/-home-coder-work"
+      if [ -d "$old" ]; then
+        mkdir -p "$new" && cp -an "$old"/. "$new"/ && rm -rf "$old"
+        echo "Claude's conversations of ~/${local.repo_name} now continue in ~/work"
+      fi
+    fi
     # ~/.local/bin (claude) on the PATH of every shell — once, in the persistent home
     grep -q 'HOME/.local/bin' "$HOME/.bashrc" 2>/dev/null || \
       echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.bashrc"
@@ -712,8 +731,10 @@ resource "coder_agent" "main" {
     cat > "$HOME/.claude/coder-workspace.md" <<'MD'
     # This Coder workspace (managed by the template docker-compose-dev — rewritten on every start)
 
-    - Workspace `${local.ws}` of `${local.owner}`, a container on the DEV server. Project folder:
-      `${local.workdir}`. The home (/home/coder) persists (server snapshots); everything outside it
+    - Workspace `${local.ws}` of `${local.owner}`, a container on the DEV server. Claude runs in
+      `${local.claude_dir}` (its conversations, trust and memory live there and survive a repository
+      change); the project folder is `${local.workdir}`${local.workdir == local.claude_dir ? "" : " — the git root: work in there (cd), its CLAUDE.md applies there"}.
+      The home (/home/coder) persists (server snapshots); everything outside it
       (apt packages, /tmp) is rebuilt on every start — persistent tools go into ~/.local/bin.
     - Docker + Docker Compose run INSIDE this workspace (Sysbox: no privileges, it sees only the
       workspace). Projects are a `compose.yaml` (frontend, backend, database, ...) in the project
@@ -844,7 +865,7 @@ resource "coder_agent" "main" {
     # Claude in tmux with Remote Control — once logged in (the first login is interactive:
     # open the "Claude" app or run `claude` in a terminal).
     if [ -f "$HOME/.claude/.credentials.json" ] && ! tmux has-session -t claude 2>/dev/null; then
-      tmux new-session -d -s claude -c "${local.workdir}" \
+      tmux new-session -d -s claude -c "${local.claude_dir}" \
         "$HOME/.local/bin/claude --continue --rc '${local.ws}' || $HOME/.local/bin/claude --rc '${local.ws}'; exec bash"
     fi
   EOT
@@ -897,7 +918,7 @@ resource "coder_app" "claude" {
   # attach to the session (Remote Control: the same conversation in the Claude app). On the
   # first start the button can be opened while the startup script still installs Claude Code /
   # clones the project — wait for both (max. 5 min) instead of failing into a bare shell.
-  command = "for i in $(seq 150); do [ -x \"$HOME/.local/bin/claude\" ] && [ -d ${local.workdir} ] && break; [ $i = 1 ] && echo 'Waiting for the workspace start (installing Claude Code, cloning the project) ...'; sleep 2; done; tmux new-session -A -s claude -c ${local.workdir} \"$HOME/.local/bin/claude --continue --rc '${local.ws}' || $HOME/.local/bin/claude --rc '${local.ws}'; exec bash\""
+  command = "for i in $(seq 150); do [ -x \"$HOME/.local/bin/claude\" ] && [ -d ${local.workdir} ] && break; [ $i = 1 ] && echo 'Waiting for the workspace start (installing Claude Code, cloning the project) ...'; sleep 2; done; tmux new-session -A -s claude -c ${local.claude_dir} \"$HOME/.local/bin/claude --continue --rc '${local.ws}' || $HOME/.local/bin/claude --rc '${local.ws}'; exec bash\""
   order   = 2
 }
 
@@ -954,8 +975,12 @@ resource "coder_app" "shared" {
 resource "docker_container" "workspace" {
   count      = data.coder_workspace.me.start_count
   image      = var.workspace_image
-  # back after a Docker/server restart (the agent reconnects with its token)
-  restart = "unless-stopped"
+  # NOT restarted by Docker itself (host reboot, daemon restart): a Sysbox container that Docker
+  # brings back on its own comes up with its root filesystem unmapped (everything owned by
+  # nobody, sudo broken, the startup script fails — seen on every DEV reboot). Started again
+  # through Coder (Stop/Start, a fresh container) it is fine. After a reboot the workspace
+  # therefore waits, stopped, for its owner's Start.
+  restart = "no"
   name       = "coder-${local.owner}-${local.ws}"
   hostname   = local.ws
   # Sysbox: Docker inside without privileges (user namespace)

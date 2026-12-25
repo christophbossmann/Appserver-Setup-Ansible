@@ -1,0 +1,59 @@
+---
+# Regenerate the Immich thumbnails that the database knows but that are NOT on disk.
+# After a restore from the box the thumbnail mirror can be OLDER than the dump set — assets
+# uploaded in between have rows for their thumbnails but no files, and the UI shows a broken
+# image for them (seen on TEST 25.12.2026, canary assets). Immich's own job "generate
+# thumbnails — missing" does NOT help there: it goes by the rows, not by the files. So the
+# gaps are found here (rows vs files) and exactly those assets get a regenerate-thumbnail job
+# (POST /api/assets/jobs) — nothing else is touched, cheap when nothing is missing.
+#
+# Logs in as the local admin (immich_bootstrap's break-glass account). Included by
+# roles/box_restore (business phase, after an immich restore) and by roles/immich_bootstrap
+# with -e immich_queue_missing_thumbs=true (by hand, any time).
+
+# asset_file rows of previews/thumbnails whose file is missing; paths are the container's
+# (/data = immich_upload_dir on the host)
+- name: Immich — assets whose thumbnail files are missing on disk
+  ansible.builtin.shell: |
+    set -o pipefail
+    docker exec {{ postgres_business_container | default('postgres-business') }} psql -U {{ postgres_business_user }} -d {{ immich_db_name }} -At -F ' ' \
+      -c "SELECT \"assetId\", path FROM asset_file WHERE type IN ('preview','thumbnail')" \
+    | while read -r id p; do [ -e "{{ immich_upload_dir }}${p#/data}" ] || echo "$id"; done | sort -u
+  args: { executable: /bin/bash }
+  register: _iq_missing
+  changed_when: false
+
+- name: Immich — regenerate them
+  when: _iq_missing.stdout | length > 0
+  block:
+    - name: Immich — log in as the local admin
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ immich_port }}/api/auth/login"
+        method: POST
+        body_format: json
+        body: { email: "{{ immich_admin_email }}", password: "{{ vault_immich_admin_password }}" }
+        status_code: [201]
+      register: _iq_login
+      no_log: true
+      retries: 12
+      delay: 5
+      until: _iq_login.status | default(0) == 201
+
+    - name: Immich — queue a regenerate-thumbnail job for them (batches of 200)
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ immich_port }}/api/assets/jobs"
+        method: POST
+        headers: { Authorization: "Bearer {{ _iq_login.json.accessToken }}" }
+        body_format: json
+        body: { name: regenerate-thumbnail, assetIds: "{{ item }}" }
+        status_code: [204]
+      loop: "{{ _iq_missing.stdout_lines | batch(200) | list }}"
+      loop_control: { label: "{{ item | length }} assets" }
+      no_log: true   # the bearer token
+      changed_when: true
+
+- name: Immich — thumbnails
+  ansible.builtin.debug:
+    msg: >-
+      {{ _iq_missing.stdout_lines | length }} asset(s) had thumbnail files missing on disk —
+      {{ 'Immich regenerates them in the background (Administration -> Jobs).' if _iq_missing.stdout | length > 0 else 'nothing to do.' }}

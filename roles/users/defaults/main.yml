@@ -5,8 +5,9 @@
 #     - name: alice
 #       sudo: true
 #       password: "{{ 'mypass' | password_hash('sha512', 'mysalt') }}"
-#       ssh_keys:
-#         - "{{ lookup('file', ssh_pubkey_dir ~ '/alice_key.pub') }}"
+#       # all of alice's public keys (one file per device); the list is written as a whole
+#       # (exclusive), so removing a file revokes that key
+#       ssh_keys: "{{ lookup('file', *query('fileglob', ssh_pubkey_dir ~ '/alice_*.pub'), wantlist=True) }}"
 #
 #     - name: deploy
 #       sudo: true

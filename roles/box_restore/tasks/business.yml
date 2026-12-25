@@ -62,6 +62,12 @@
       retries: 60
       delay: 5
 
+    # the thumbnail mirror may be older than the dump set — let Immich fill the gaps
+    - name: Immich — generate the thumbnails the mirror did not have
+      when: "'immich' in _br_restore"
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/immich_queue_missing_thumbs.yml"
+
+
     - name: Immich — not in maintenance mode (a dump taken during an upgrade carries it)
       ansible.builtin.command: docker exec immich-server immich-admin disable-maintenance-mode
       changed_when: false

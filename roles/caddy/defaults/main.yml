@@ -159,9 +159,14 @@ caddy_zerossl_api_key: ""
 #   restore_cached_ssl_certificates: BEFORE Caddy starts, restore the cached certs — but
 #     ONLY if the cache exists and EVERY cert in it is still valid (unexpired). Expired/
 #     missing -> skip and let Caddy issue fresh.
+# The cache is the FALLBACK: a rebuild from the Storage Box (roles/box_restore, tls:RESTORE)
+# brings the store back from the host's own restore set (roles/storagebox_backup puts it into
+# every set), staged at caddy_box_tls_stage and installed here before Caddy starts; the cache
+# is then not consulted.
 cache_ssl_certificates: true
 restore_cached_ssl_certificates: false
 caddy_cert_cache_dir: "~/.ansible/caddy-certs"
+caddy_box_tls_stage: "{{ box_restore_tls_stage | default('/var/lib/box-restore/tls-store') }}"
 caddy_user: caddy
 
 # Seed acme-dns credentials for fresh servers to avoid re-registration. If set and the

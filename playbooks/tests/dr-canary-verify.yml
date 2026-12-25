@@ -12,11 +12,13 @@
     that: _c.host == inventory_hostname
     fail_msg: "{{ canary_file }} was seeded on {{ _c.host }}, not on {{ inventory_hostname }}"
 
-- name: Verify — download dir
+# a fresh dir every time: with a file already there, uri would send If-Modified-Since and get a 304
+- name: Verify — download dir (emptied)
   ansible.builtin.file:
     path: "{{ canary_work }}/got"
-    state: directory
+    state: "{{ item }}"
     mode: "0700"
+  loop: [absent, directory]
 
 # ---- immich ---------------------------------------------------------------------------------
 - name: Verify — Immich
@@ -48,6 +50,7 @@
         headers: { Authorization: "Bearer {{ _cv_im_login.json.accessToken }}" }
         dest: "{{ canary_work }}/got/{{ item.file }}"
         status_code: [200, 404]
+        force: true
       loop: "{{ _c.immich.assets }}"
       loop_control: { label: "{{ item.file }}" }
       register: _cv_im_dl
@@ -67,6 +70,7 @@
         headers: { Authorization: "Bearer {{ _cv_im_login.json.accessToken }}" }
         dest: "{{ canary_work }}/got/{{ item.file }}.thumb"
         status_code: [200, 404]
+        force: true
       loop: "{{ _c.immich.assets }}"
       loop_control: { label: "{{ item.file }}" }
       register: _cv_im_th
@@ -102,12 +106,16 @@
       loop: "{{ _c.immich.assets | zip(_cv_im_get.results, _cv_im_dl.results, _cv_im_sha.results, _cv_im_th.results) | list }}"
       loop_control: { label: "{{ item.0.file }}" }
 
+    # album share: since Immich 3.4 the owner is an albumUsers entry with role 'owner', the rest are the shared-with users
     - name: Immich — results (album, flags, size)
       ansible.builtin.set_fact:
         _cv: >-
           {{ _cv
              + [{'check': 'immich album ' ~ _c.immich.album.name, 'ok': _cv_im_album.status == 200 and _cv_im_album.json.albumName == _c.immich.album.name and (_cv_im_album.json.assetCount | int) == (_c.immich.assets | length),
                  'detail': 'HTTP ' ~ _cv_im_album.status ~ ', ' ~ (_cv_im_album.json.assetCount | default('-')) ~ ' of ' ~ (_c.immich.assets | length) ~ ' assets'}]
+             + [{'check': 'immich album shared with ' ~ (_c.immich.album.shared_with | default([]) | length) ~ ' user(s)',
+                 'ok': (_cv_im_album.json.albumUsers | default([]) | rejectattr('role', 'equalto', 'owner') | map(attribute='user.id') | sort) == (_c.immich.album.shared_with | default([]) | sort),
+                 'detail': (_cv_im_album.json.albumUsers | default([]) | rejectattr('role', 'equalto', 'owner') | map(attribute='user.name') | join(', ')) | default('nobody', true)}]
              + [{'check': 'immich favourite flag', 'ok': (_fav.json.isFavorite | default(false)) | bool,
                  'detail': 'isFavorite=' ~ (_fav.json.isFavorite | default('-'))}]
              + [{'check': 'immich description', 'ok': (_desc.json.exifInfo.description | default('')) == _c.immich.described.description,
@@ -149,6 +157,7 @@
         force_basic_auth: true
         dest: "{{ canary_work }}/got/{{ item.name }}"
         status_code: [200, 404]
+        force: true
       loop: "{{ _c.nextcloud.files }}"
       loop_control: { label: "{{ item.name }}" }
       register: _cv_nc_dl
@@ -168,6 +177,7 @@
         headers: { Host: "{{ _nc_host }}" }
         dest: "{{ canary_work }}/got/share.bin"
         status_code: [200, 404]
+        force: true
       register: _cv_nc_share
       no_log: true
 
@@ -244,8 +254,8 @@
     - name: Headscale — users and the canary's pre-auth keys
       ansible.builtin.shell: |
         set -euo pipefail
-        docker exec headscale headscale users list -o json | python3 -c 'import json,sys; print(",".join(u["id"] + "=" + u["name"] for u in (json.load(sys.stdin) or [])))'
-        docker exec headscale headscale preauthkeys list --user {{ _c.headscale.user_id }} -o json 2>/dev/null | python3 -c 'import json,sys; print(",".join(k["id"] for k in (json.load(sys.stdin) or [])))' || echo ""
+        docker exec headscale headscale users list -o json | python3 -c 'import json,sys; print(",".join(str(u["id"]) + "=" + u["name"] for u in (json.load(sys.stdin) or [])))'
+        docker exec headscale headscale preauthkeys list -o json 2>/dev/null | python3 -c 'import json,sys; print(",".join(str(k["id"]) for k in (json.load(sys.stdin) or []) if str(k.get("user", {}).get("id")) == "{{ _c.headscale.user_id }}"))' || echo ""
       args: { executable: /bin/bash }
       register: _cv_hs
       changed_when: false
@@ -267,11 +277,20 @@
   register: _cv_ssh
   changed_when: false
 
+- name: Verify — the host's ACME account(s)
+  ansible.builtin.shell: shopt -s nullglob; for k in {{ caddy_acme_cert_store | default('/var/lib/caddy/.local/share/caddy') }}/acme/*/users/*/*.key; do sha256sum "$k" | cut -c1-16; done | sort
+  args: { executable: /bin/bash }
+  become: true
+  register: _cv_acme
+  changed_when: false
+
 - name: Verify — results (sshd)
   ansible.builtin.set_fact:
     _cv: >-
       {{ _cv + [{'check': 'ssh host keys', 'ok': _cv_ssh.stdout_lines == _c.ssh_host_keys,
-                 'detail': (_cv_ssh.stdout_lines | length) ~ ' keys, ' ~ (_cv_ssh.stdout_lines | intersect(_c.ssh_host_keys) | length) ~ ' as seeded'}] }}
+                 'detail': (_cv_ssh.stdout_lines | length) ~ ' keys, ' ~ (_cv_ssh.stdout_lines | intersect(_c.ssh_host_keys) | length) ~ ' as seeded'}]
+             + [{'check': 'acme account (caddy tls store)', 'ok': _cv_acme.stdout_lines == (_c.acme_accounts | default([])),
+                 'detail': (_cv_acme.stdout_lines | length) ~ ' key(s), ' ~ (_cv_acme.stdout_lines | intersect(_c.acme_accounts | default([])) | length) ~ ' as seeded'}] }}
 
 - name: Verify — every check
   ansible.builtin.debug:

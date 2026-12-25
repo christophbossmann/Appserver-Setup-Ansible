@@ -4,7 +4,7 @@
     that:
       - restore_confirm | default('') == 'YES'
       - _br_modes | length > 0
-      - _br_modes.keys() | list | difference(['immich', 'nextcloud', 'authentik', 'headscale', 'github_runner', 'ssh_host_keys']) | length == 0
+      - _br_modes.keys() | list | difference(['immich', 'nextcloud', 'authentik', 'headscale', 'github_runner', 'ssh_host_keys', 'tls']) | length == 0
       - _br_modes.values() | list | difference(['FRESH', 'RESTORE']) | length == 0
       - storagebox_enabled | default(false) | bool
       - _br_crypt | length > 0
@@ -15,8 +15,10 @@
       alone from an older set; FRESH: an empty tailnet), github_runner (RESTORE: the runner's
       registration, same runner without a new token — only on a host with github_runners; FRESH:
       registers anew with a token), ssh_host_keys (RESTORE: the server's SSH host keys, same
-      identity towards every client; FRESH: the keys of the fresh install stay); modes FRESH,
-      RESTORE (got {{ _br_modes }})
+      identity towards every client; FRESH: the keys of the fresh install stay), tls (RESTORE:
+      Caddy's TLS store — ACME account + still-valid certificates — before Caddy starts; FRESH:
+      Caddy issues anew); modes FRESH,
+      RESTORE, or all:<MODE> for every app the host has (got {{ _br_modes }})
       — plus -e restore_confirm=YES and the Storage Box with its rclone crypt remote on this host.
 
 - name: The app's box layout must be the encrypted one
@@ -98,7 +100,8 @@
 
     # Identity files act in the name of the host that wrote the set: its tailscaled.state logs
     # in as its VPN node, github-runner.tar takes over its runner (deployments would land here),
-    # ssh-host-keys.tar answers as it. Another host restoring this host's data (the drill: PROD's
+    # ssh-host-keys.tar answers as it, tls-store.tar holds its certificates' keys and its ACME
+    # account. Another host restoring this host's data (the drill: PROD's
     # set on DEV) gets its data, never its identity — unless the operator names the old host
     # (-e restore_identity_from=<inventory_hostname of the set>: a replacement server).
     - name: Whose set is it?
@@ -123,7 +126,7 @@
           A set without marker: pick a newer one (restore_dump_set) or make one
           (storagebox-backup dumps --force on the old host).
       vars:
-        _br_identity: "{{ _br_restore | select('in', ['headscale', 'github_runner', 'ssh_host_keys']) | list }}"
+        _br_identity: "{{ _br_restore | select('in', ['headscale', 'github_runner', 'ssh_host_keys', 'tls']) | list }}"
         _br_set_host: "{{ (_br_set_host_raw.stdout | default('')) | trim }}"
 
     # headscale: a set with headscale.sqlite carries the whole VPN state (+ noise key,
@@ -138,11 +141,12 @@
         fail_msg: "Dump set {{ _br_set }} lacks {{ _br_need | difference(_br_files.stdout_lines) }}"
       vars:
         _br_need: >-
-          {{ _br_restore | reject('in', ['headscale', 'github_runner', 'ssh_host_keys']) | map('regex_replace', '$', '.dump') | list
+          {{ _br_restore | reject('in', ['headscale', 'github_runner', 'ssh_host_keys', 'tls']) | map('regex_replace', '$', '.dump') | list
              + (['headscale-noise_private.key'] if (_br_hs_state | bool) else
                 (['headscale-policy.json'] if 'headscale' in _br_restore else []))
              + (['github-runner.tar'] if 'github_runner' in _br_restore else [])
-             + (['ssh-host-keys.tar'] if 'ssh_host_keys' in _br_restore else []) }}
+             + (['ssh-host-keys.tar'] if 'ssh_host_keys' in _br_restore else [])
+             + (['tls-store.tar'] if 'tls' in _br_restore else []) }}
 
     - name: Plan
       ansible.builtin.debug:
@@ -151,19 +155,21 @@
           '{{ storagebox_root_path }}', dump set {{ _br_set }}{{ (' written by ' ~ (_br_set_host_raw.stdout | trim)) if (_br_set_host_raw.stdout is defined) else '' }}{{ ' (+ Nextcloud config values)' if 'nextcloud-config.json' in _br_files.stdout_lines else '' }}{{
           ' (+ headscale state: control server + node identity)' if (_br_hs_state | bool) else (' (+ headscale policy only — older set)' if 'headscale' in _br_restore else '') }}{{
           ' (+ GitHub runner registration)' if 'github_runner' in _br_restore else '' }}{{
-          ' (+ SSH host keys)' if 'ssh_host_keys' in _br_restore else '' }}.
+          ' (+ SSH host keys)' if 'ssh_host_keys' in _br_restore else '' }}{{
+          ' (+ TLS store: ACME account + certificates)' if 'tls' in _br_restore else '' }}.
           Old backup state set aside at the end (*.before-rebuild-{{ _br_stamp }}).
 
     - name: Download the dumps of the restored apps
       ansible.builtin.command:
         argv: >-
           {{ _br_rclone + ['copy', _br_backup ~ '/' ~ _br_sets_dir ~ '/' ~ _br_set, box_restore_work_dir ~ '/' ~ _br_set]
-             + (_br_restore | reject('in', ['headscale', 'github_runner', 'ssh_host_keys']) | map('regex_replace', '$', '.dump') | map('regex_replace', '^', '--include=') | list)
+             + (_br_restore | reject('in', ['headscale', 'github_runner', 'ssh_host_keys', 'tls']) | map('regex_replace', '$', '.dump') | map('regex_replace', '^', '--include=') | list)
              + (['--include=nextcloud-config.json'] if 'nextcloud' in _br_restore else [])
              + (['--include=headscale-policy.json', '--include=headscale.sqlite', '--include=headscale-noise_private.key', '--include=tailscaled.state']
                 if 'headscale' in _br_restore else [])
              + (['--include=github-runner.tar'] if 'github_runner' in _br_restore else [])
-             + (['--include=ssh-host-keys.tar'] if 'ssh_host_keys' in _br_restore else []) }}
+             + (['--include=ssh-host-keys.tar'] if 'ssh_host_keys' in _br_restore else [])
+             + (['--include=tls-store.tar'] if 'tls' in _br_restore else []) }}
       changed_when: true
 
     - name: Dump dir readable by root only
@@ -245,6 +251,68 @@
       ansible.builtin.copy:
         content: "{{ _br_set }}\n"
         dest: "{{ box_restore_state_dir }}/ssh_host_keys.done"
+        mode: "0644"
+
+# ---- tls RESTORE: Caddy's TLS store (certificates + ACME account) staged for roles/caddy ----------
+# The store holds the issued certificates with their keys and the ACME account — for a CA with
+# single-use EAB keys (Google Trust Services) the account is what a rebuilt server cannot get
+# back by itself. The set's copy is unpacked here and left for roles/caddy (runs later, after the
+# package has created the caddy user) to install BEFORE Caddy starts; the controller-side cert
+# cache is then not consulted. The account always; the certificates only if every one of them is
+# still valid (else Caddy re-issues them with the restored account). A store that already holds
+# certificates is left alone (restore_force overrides).
+- name: TLS — Caddy's store from the dump set
+  when: "'tls' in _br_restore"
+  vars:
+    _br_tls_tar: "{{ box_restore_work_dir }}/{{ _br_set }}/tls-store.tar"
+    _br_tls_store: "{{ caddy_acme_cert_store | default('/var/lib/caddy/.local/share/caddy') }}"
+  block:
+    - name: TLS — certificates in the store already?
+      ansible.builtin.find:
+        paths: "{{ _br_tls_store }}/certificates"
+        patterns: "*.crt"
+        recurse: true
+      register: _br_tls_have
+      failed_when: false
+
+    - name: TLS — refuse to replace a store that holds certificates (a rebuilt server has none)
+      ansible.builtin.assert:
+        that: ((_br_tls_have.matched | default(0)) == 0) or (restore_force | bool)
+        fail_msg: >-
+          {{ _br_tls_store }} already holds {{ _br_tls_have.matched | default(0) }} certificate(s) —
+          Caddy runs here already. Replacing them on purpose: -e restore_force=true.
+
+    - name: TLS — unpack the set's store, keep the certificates only while all are valid
+      ansible.builtin.shell: |
+        set -euo pipefail
+        rm -rf '{{ box_restore_tls_stage }}'; mkdir -p -m 700 '{{ box_restore_tls_stage }}'
+        tar -C '{{ box_restore_tls_stage }}' -xf '{{ _br_tls_tar }}'
+        n=0; bad=0
+        for c in $(find '{{ box_restore_tls_stage }}/certificates' -type f -name '*.crt' 2>/dev/null); do
+          n=$((n+1)); openssl x509 -checkend 0 -noout -in "$c" >/dev/null 2>&1 || bad=$((bad+1))
+        done
+        if [ "$n" -eq 0 ] || [ "$bad" -gt 0 ]; then
+          rm -rf '{{ box_restore_tls_stage }}/certificates'; echo "no still-valid certificates ($n in the set, $bad expired) — Caddy re-issues them"
+        else
+          echo "$n still-valid certificate(s)"
+        fi
+        if [ -d '{{ box_restore_tls_stage }}/acme' ]; then echo "ACME account: $(find '{{ box_restore_tls_stage }}/acme' -name '*.key' | wc -l) key(s)"
+        else echo "no ACME account in the set"; fi
+      args: { executable: /bin/bash }
+      register: _br_tls_unpack
+      changed_when: true
+
+    - name: TLS — staged for roles/caddy
+      ansible.builtin.debug:
+        msg: >-
+          TLS store of set {{ _br_set }}: {{ _br_tls_unpack.stdout_lines | join('; ') }} — waits in
+          {{ box_restore_tls_stage }}; roles/caddy installs it before Caddy starts (the
+          controller's cert cache is not consulted).
+
+    - name: TLS — restored once on this host
+      ansible.builtin.copy:
+        content: "{{ _br_set }}\n"
+        dest: "{{ box_restore_state_dir }}/tls.done"
         mode: "0644"
 
 # ---- headscale RESTORE: the VPN state back BEFORE the control server and this node start -------

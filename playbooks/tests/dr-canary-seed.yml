@@ -14,6 +14,32 @@
       {{ canary_file }} exists — the canary of an earlier seed. Verify it first (-e canary=verify)
       or replant on purpose with -e canary_force=true (the old items stay in the apps).
 
+# Leftovers of an earlier seed (one that stopped halfway, or a drill not cleaned up) would make
+# this one fail halfway too (user exists) and leave duplicates — check before touching anything.
+- name: Seed — leftovers of an earlier canary in the apps?
+  ansible.builtin.shell: |
+    set -uo pipefail
+    left=""
+    if {{ _has_nextcloud | bool | lower }} && docker exec -u www-data nextcloud php occ user:info {{ canary_user }} >/dev/null 2>&1; then left="$left nextcloud-user"; fi
+    if {{ _has_authentik | bool | lower }}; then
+      n=$(curl -sf -H 'Authorization: Bearer {{ vault_authentik_bootstrap_token }}' '{{ _ak }}/api/v3/core/users/?username={{ canary_user }}' | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["results"]))' 2>/dev/null || echo 0)
+      [ "$n" != "0" ] && left="$left authentik-user"
+    fi
+    if {{ _has_headscale | bool | lower }}; then
+      n=$(docker exec headscale headscale users list -o json 2>/dev/null | python3 -c 'import json,sys; print(sum(1 for u in (json.load(sys.stdin) or []) if u["name"].startswith("dr-canary-")))' 2>/dev/null || echo 0)
+      [ "$n" != "0" ] && left="$left headscale-user"
+    fi
+    echo "$left"
+  args: { executable: /bin/bash }
+  register: _cs_left
+  changed_when: false
+  no_log: true
+
+- name: Seed — refuse to plant on top of them
+  ansible.builtin.assert:
+    that: _cs_left.stdout | trim | length == 0
+    fail_msg: "Canary leftovers in the apps ({{ _cs_left.stdout | trim }}) — run -e canary=cleanup first."
+
 - name: Seed — one random marker for this canary
   ansible.builtin.set_fact:
     _cs_rand: "{{ lookup('password', '/dev/null chars=ascii_lowercase,digits length=10') }}"
@@ -36,27 +62,24 @@
       register: _cs_im_login
       no_log: true
 
-    - name: Immich — 3 generated photos (random noise, PNG) in the scratch dir
+    # Recognisable test images (not noise): three different ffmpeg test patterns, each labelled
+    # with the canary id and the time stamp, plus a short test-pattern video — all made by the
+    # ffmpeg the immich-server image carries, so nothing is installed on the host. The label
+    # makes every seed unique (Immich de-duplicates identical files).
+    - name: Immich — 3 labelled test images + 1 test video in the scratch dir
       ansible.builtin.shell: |
         set -euo pipefail
         mkdir -p {{ canary_work }}/immich && cd {{ canary_work }}/immich
-        python3 - <<'PY'
-        import os, struct, zlib
-        def png(path, w, h):
-            raw = b''.join(b'\x00' + os.urandom(w * 3) for _ in range(h))
-            def chunk(t, d): return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
-            with open(path, 'wb') as f:
-                f.write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
-                        + chunk(b'IDAT', zlib.compress(raw, 6)) + chunk(b'IEND', b''))
-        for i in (1, 2, 3): png('canary-%d.png' % i, 320 + 40 * i, 240)
-        PY
-        # a short test-pattern video through the ffmpeg the immich-server image carries
-        if docker exec immich-server ffmpeg -loglevel error -y -f lavfi -i testsrc=duration=2:size=320x240:rate=10 -pix_fmt yuv420p /tmp/canary-4.mp4 \
-           && docker cp immich-server:/tmp/canary-4.mp4 canary-4.mp4; then
-          docker exec immich-server rm -f /tmp/canary-4.mp4
-        else
-          echo "no video (ffmpeg in immich-server failed)" >&2
-        fi
+        # two lines at the bottom: "DR canary N" (size $2) and the id + stamp (size $3)
+        label() { t="fontcolor=white:borderw=3:bordercolor=black:x=(w-text_w)/2"; echo "drawtext=text='DR canary $1':fontsize=$2:$t:y=h-text_h-$(( $3 * 2 )),drawtext=text='{{ _cs_rand }} {{ _cs_stamp }}':fontsize=$3:$t:y=h-text_h-12"; }
+        gen() { docker exec immich-server ffmpeg -loglevel error -y "$@"; }
+        gen -f lavfi -i "testsrc2=size=800x600:rate=1" -vf "$(label 1 48 24)" -frames:v 1 /tmp/canary-1.png
+        gen -f lavfi -i "smptehdbars=size=960x540:rate=1" -vf "$(label 2 48 24)" -frames:v 1 /tmp/canary-2.png
+        gen -f lavfi -i "mandelbrot=size=720x720:rate=1" -ss 3 -vf "$(label 3 40 22)" -frames:v 1 /tmp/canary-3.png
+        gen -f lavfi -i "testsrc=duration=3:size=640x360:rate=10" -vf "$(label 4 28 16)" -pix_fmt yuv420p /tmp/canary-4.mp4
+        for f in canary-1.png canary-2.png canary-3.png canary-4.mp4; do
+          docker cp immich-server:/tmp/$f $f && docker exec immich-server rm -f /tmp/$f
+        done
         ls -1 canary-*
       args: { executable: /bin/bash }
       register: _cs_im_files
@@ -69,23 +92,30 @@
       loop: "{{ _cs_im_files.stdout_lines }}"
       register: _cs_im_sha
 
+    # curl, not the uri module: uri's form-multipart base64-encodes binary parts (an email-style
+    # Content-Transfer-Encoding header), and Immich stores that text as the "photo".
     - name: Immich — upload
-      ansible.builtin.uri:
-        url: "{{ _immich }}/api/assets"
-        method: POST
-        headers: { Authorization: "Bearer {{ _cs_im_login.json.accessToken }}" }
-        body_format: form-multipart
-        body:
-          assetData:
-            filename: "{{ canary_work }}/immich/{{ item }}"
-            mime_type: "{{ 'video/mp4' if item.endswith('.mp4') else 'image/png' }}"
-          deviceAssetId: "dr-canary-{{ _cs_rand }}-{{ item }}"
-          deviceId: "dr-canary"
-          fileCreatedAt: "{{ '%Y-%m-%dT%H:%M:%S.000Z' | strftime }}"
-          fileModifiedAt: "{{ '%Y-%m-%dT%H:%M:%S.000Z' | strftime }}"
-        status_code: [200, 201]
+      ansible.builtin.shell: |
+        set -euo pipefail
+        curl -sS --fail-with-body -X POST "{{ _immich }}/api/assets" \
+          -H "Authorization: Bearer $IMMICH_TOKEN" -H "Accept: application/json" \
+          -F "assetData=@{{ canary_work }}/immich/{{ item }};type={{ 'video/mp4' if item.endswith('.mp4') else 'image/png' }}" \
+          -F "deviceAssetId=dr-canary-{{ _cs_rand }}-{{ item }}" -F "deviceId=dr-canary" \
+          -F "fileCreatedAt={{ _cs_now }}" -F "fileModifiedAt={{ _cs_now }}"
+      args: { executable: /bin/bash }
+      environment: { IMMICH_TOKEN: "{{ _cs_im_login.json.accessToken }}" }
+      vars: { _cs_now: "{{ '%Y-%m-%dT%H:%M:%S.000Z' | strftime }}" }
       loop: "{{ _cs_im_files.stdout_lines }}"
-      register: _cs_im_up
+      register: _cs_im_up_raw
+      changed_when: true
+      no_log: true
+
+    - name: Immich — the upload results in the shape the rest expects (item + json)
+      ansible.builtin.set_fact:
+        _cs_im_up: "{{ {'results': (_cs_im_up_json | from_json)} }}"
+      vars:
+        _cs_im_up_json: >-
+          [{% for r in _cs_im_up_raw.results %}{"item": "{{ r.item }}", "json": {{ r.stdout }}}{{ ',' if not loop.last }}{% endfor %}]
       no_log: true
 
     - name: Immich — album
@@ -100,6 +130,34 @@
           assetIds: "{{ _cs_im_up.results | map(attribute='json.id') | list }}"
         status_code: [201]
       register: _cs_im_album
+      no_log: true
+
+    - name: Immich — the other users (the album is shared with all of them, as viewers)
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/users"
+        headers: { Authorization: "Bearer {{ _cs_im_login.json.accessToken }}" }
+        status_code: [200]
+      register: _cs_im_users
+      no_log: true
+
+    - name: Immich — everyone but the admin who seeds (empty on a fresh host before anyone logged in)
+      ansible.builtin.set_fact:
+        _cs_im_others: "{{ _cs_im_users.json | rejectattr('id', 'equalto', _cs_im_login.json.userId) | list }}"
+      no_log: true
+
+    - name: Immich — share the album
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/albums/{{ _cs_im_album.json.id }}/users"
+        method: PUT
+        headers: { Authorization: "Bearer {{ _cs_im_login.json.accessToken }}" }
+        body_format: json
+        body:
+          albumUsers: "{{ _cs_im_share_json | from_json }}"
+        status_code: [200]
+      vars:
+        _cs_im_share_json: >-
+          [{% for u in _cs_im_others %}{"userId": "{{ u.id }}", "role": "viewer"}{{ ',' if not loop.last }}{% endfor %}]
+      when: _cs_im_others | length > 0
       no_log: true
 
     - name: Immich — the first photo a favourite, the second with a description
@@ -158,7 +216,8 @@
       ansible.builtin.set_fact:
         _cs: >-
           {{ _cs | combine({'immich': {
-               'album': {'id': _cs_im_album.json.id, 'name': _cs_im_album.json.albumName},
+               'album': {'id': _cs_im_album.json.id, 'name': _cs_im_album.json.albumName,
+                         'shared_with': _cs_im_others | map(attribute='id') | list},
                'assets': _cs_im_assets,
                'favorite': _cs_im_up.results[0].json.id,
                'described': {'id': _cs_im_up.results[1].json.id, 'description': 'canary ' ~ _cs_rand},
@@ -232,6 +291,7 @@
         url_password: "{{ _cs_nc_user.stdout_lines | last }}"
         force_basic_auth: true
         src: "{{ canary_work }}/nextcloud/{{ item }}"
+        remote_src: true          # generated on the host
         status_code: [201, 204]
       loop: "{{ _cs_nc_files.stdout_lines }}"
       no_log: true
@@ -346,9 +406,8 @@
       ansible.builtin.shell: |
         set -euo pipefail
         docker exec headscale headscale users create dr-canary-{{ _cs_rand }} >/dev/null
-        uid=$(docker exec headscale headscale users list -o json | python3 -c 'import json,sys; print([u["id"] for u in json.load(sys.stdin) if u["name"]=="dr-canary-{{ _cs_rand }}"][0])')
-        docker exec headscale headscale preauthkeys create --user "$uid" --expiration 720h -o json >/dev/null
-        kid=$(docker exec headscale headscale preauthkeys list --user "$uid" -o json | python3 -c 'import json,sys; print(sorted(json.load(sys.stdin), key=lambda k: int(k["id"]))[-1]["id"])')
+        uid=$(docker exec headscale headscale users list -o json | python3 -c 'import json,sys; print([str(u["id"]) for u in json.load(sys.stdin) if u["name"]=="dr-canary-{{ _cs_rand }}"][0])')
+        kid=$(docker exec headscale headscale preauthkeys create --user "$uid" --expiration 720h -o json | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["id"]))')
         echo "$uid $kid"
       args: { executable: /bin/bash }
       register: _cs_hs
@@ -367,6 +426,14 @@
   register: _cs_ssh
   changed_when: false
 
+# the ACME account key(s) in Caddy's store: a rebuild from the box must bring the same account back
+- name: Seed — the host's ACME account(s)
+  ansible.builtin.shell: shopt -s nullglob; for k in {{ caddy_acme_cert_store | default('/var/lib/caddy/.local/share/caddy') }}/acme/*/users/*/*.key; do sha256sum "$k" | cut -c1-16; done | sort
+  args: { executable: /bin/bash }
+  become: true
+  register: _cs_acme
+  changed_when: false
+
 - name: Seed — the record on the controller
   block:
     - name: Seed — its folder
@@ -377,7 +444,7 @@
 
     - name: Seed — write it
       ansible.builtin.copy:
-        content: "{{ _cs | combine({'host': inventory_hostname, 'seeded': _cs_stamp, 'ssh_host_keys': _cs_ssh.stdout_lines}) | to_nice_json }}\n"
+        content: "{{ _cs | combine({'host': inventory_hostname, 'seeded': _cs_stamp, 'ssh_host_keys': _cs_ssh.stdout_lines, 'acme_accounts': _cs_acme.stdout_lines}) | to_nice_json }}\n"
         dest: "{{ canary_file }}"
         mode: "0600"
       no_log: true

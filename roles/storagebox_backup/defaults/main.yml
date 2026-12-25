@@ -66,6 +66,13 @@ storagebox_backup_github_runner: "{{ storagebox_backup_remote | default('') | le
 # so a rebuilt server answers with the SAME host key (box_restore, ssh_host_keys:RESTORE) and no
 # client sees "REMOTE HOST IDENTIFICATION HAS CHANGED". Private keys inside: encrypted target only.
 storagebox_backup_ssh_host_keys: "{{ storagebox_backup_remote | default('') | length > 0 }}"
+# With each set: tls-store.tar — Caddy's TLS store: the issued certificates with their keys and
+# the ACME account. For a CA with single-use EAB keys (Google Trust Services) the account is what
+# a rebuilt server cannot get back by itself; box_restore (tls:RESTORE) puts it back before Caddy
+# starts, so nothing on the controller (its cert cache) is needed. Private keys inside: encrypted
+# target only.
+storagebox_backup_tls_store: "{{ storagebox_backup_remote | default('') | length > 0 }}"
+storagebox_backup_tls_store_dir: "{{ caddy_acme_cert_store | default('/var/lib/caddy/.local/share/caddy') }}"
 # name = file name on the box; container/user/db = where pg_dump runs.
 storagebox_backup_databases:
   - { name: authentik, container: authentik-postgres, user: authentik, db: authentik }

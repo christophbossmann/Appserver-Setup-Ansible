@@ -344,14 +344,17 @@ ansible-playbook playbooks/server-all.yml --limit <host> \
 
 | App | `FRESH` | `RESTORE` |
 |---|---|---|
-| immich | old folder renamed aside, starts empty | originals used where they are; database + thumbnails from the dump set; photos newer than the dump imported again |
+| immich | old folder renamed aside, starts empty | originals used where they are; database + thumbnails from the dump set (thumbnails the mirror did not have yet are generated again by Immich, queued by the restore); photos newer than the dump imported again |
 | nextcloud | old data folder renamed aside, installs empty | database + data (set aside for the installer, which needs an empty folder, and put back), instanceid / secret / passwordsalt, file scan |
 | authentik | installs new (blueprints) | database; blueprints + `authentik_bootstrap` re-apply the host's URLs, providers, passwords |
 | headscale | empty tailnet, every device logs in again | the VPN state back before headscale and this node start: headscale's database + noise key (where this host is the `vpn_controller`) and this node's `tailscaled.state` — same control server, same node, nobody logs in again; an older set with only the policy: the policy alone |
 | ssh_host_keys | the fresh install's keys stay, every client accepts the new identity once | the server's SSH host keys from the dump set, sshd restarted — the same identity towards every client (a client that accepted the fresh key: `ssh-keygen -R <host>`) |
+| tls | Caddy issues new certificates (a CA with single-use EAB keys then needs a fresh key in the vault) | Caddy's TLS store from the dump set before Caddy starts: the ACME account always, the certificates while every one is still valid — nothing on the controller (its cert cache) is needed |
 | github_runner | registers anew (`-e github_runner_token=…`) | the runner's registration files back before `roles/github_runner` runs — the same runner, no new token (unless GitHub removed it after 14 days offline); only on a host with `github_runners` |
 
 - An app not listed is left alone; write the list without spaces (`-e` splits on them).
+  `all:RESTORE` (or `all:FRESH`) stands for every app the host has — the full disaster recovery;
+  an explicit `app:MODE` next to it wins for that app (`all:RESTORE,nextcloud:FRESH`).
 - **Nothing on the box is deleted or overwritten** — old folders are renamed aside
   (`<folder>.before-fresh-<stamp>`) or used in place. In every rebuild `backup/restore-sets` goes
   aside too (`.before-rebuild-<stamp>`, after the restore read from it), so the new server's
@@ -369,9 +372,9 @@ ansible-playbook playbooks/server-all.yml --limit <host> \
 - Extra local block storage (`btrfs_extra_devices`, host_vars) joins the root btrfs. After a
   reinstall of the system disk it carries the rest of the OLD filesystem — recognised (its partner
   is missing) and wiped + added again automatically; anything else on it stops the run.
-- **Identity stays with its host:** `headscale`, `github_runner` and `ssh_host_keys` are put back
-  only from the host's own set (file `set-host` in every set). A host restoring another host's
-  data gets the data, never its VPN node, runner or SSH identity — a replacement server with a
+- **Identity stays with its host:** `headscale`, `github_runner`, `ssh_host_keys` and `tls` are put
+  back only from the host's own set (file `set-host` in every set). A host restoring another host's
+  data gets the data, never its VPN node, runner, SSH identity or certificates — a replacement server with a
   new inventory name takes them over on purpose with `-e restore_identity_from=<old host>`.
 - **Testing it with another host's state** (e.g. PROD's on DEV): copy that host's folder into
   this host's folder on the box first — encrypted bytes, one key pair for the whole box —

@@ -11,10 +11,12 @@
 #
 # A tailnet can hold several hosts (setup profiles: a dev_setup host joins the tailnet of its
 # vpn_controller). Headscale reads the records from a FILE (dns.extra_records_path, watched — no
-# restart), and this role writes the COMPLETE file of every Headscale in the inventory: all hosts
-# whose vpn_controller it is, their IPs from that Headscale's own node list. It runs on every host
-# and writes to the controllers with delegate_to — so a joined host's run (or one that just left
-# a tailnet) updates them too; the file is the only thing it touches there.
+# restart), and this role writes the COMPLETE file of the Headscale THIS host belongs to (its
+# vpn_controller, or itself when it runs one): all hosts whose vpn_controller it is, their IPs
+# from that Headscale's own node list. A joined host writes to its controller with delegate_to —
+# so its run updates the file too; the file is the only thing it touches there. Never the file of
+# an unrelated Headscale: a run of the TEST host with DEV commented out of the inventory rewrote
+# PROD's file without DEV's names (13.12.2026) — only the own tailnet since then.
 #
 #   first pass  (before the headscale stack): the controller's file exists (headscale needs it)
 #   second pass (headscale_int_dns_require_ip, after tailscale_enrol): derive + write
@@ -55,14 +57,13 @@
     - name: Records of every tailnet (second pass)
       when: headscale_int_dns_require_ip | default(false) | bool
       block:
-        # The Headscales (controllers) and their hosts. Hosts outside the setup profiles (no
-        # vpn_controller) run their own Headscale alone, as before.
-        - name: Tailnets in the inventory
+        # The Headscale of the own tailnet (a list, the tasks below loop over it). Hosts outside
+        # the setup profiles (no vpn_controller) run their own Headscale alone, as before.
+        - name: The own tailnet's Headscale
           ansible.builtin.set_fact:
             _hs_ctrls: >-
-              {{ ((groups['setups'] | default([])) | map('extract', hostvars, 'vpn_controller') | list
-                  + ([] if vpn_controller is defined else ([inventory_hostname] if 'headscale' in (caddy_services | default({})) else [])))
-                 | unique | list }}
+              {{ [vpn_controller] if vpn_controller is defined
+                 else ([inventory_hostname] if 'headscale' in (caddy_services | default({})) else []) }}
 
         # headscale runs BEFORE caddy, so the route definitions are loaded here (same glob as
         # roles/caddy/tasks/resolve_routes.yml) — caddy_route_<svc>.hostname_label.

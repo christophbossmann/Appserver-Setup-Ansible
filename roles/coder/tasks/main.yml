@@ -206,37 +206,119 @@
     # The login session above expires; the CLI keeps a long-lived admin token instead
     # (CODER_MAX_ADMIN_TOKEN_LIFETIME raised in the compose file). A marker in the server home
     # records that it was done (survives restarts and upgrades, not a rebuild).
+    # --use-token-as-session: without it `coder login --token` only USES the token to mint a
+    # new, short-lived session key and stores that one — the CLI was then logged out after a
+    # day while the 10-year token sat unused (seen 25.12.2026).
+    # Tokens cannot be chosen, coder mints them — so a CLI that lost its login (server home gone,
+    # DB kept) is logged in again with the bootstrap admin's password from the vault. Coder blocks
+    # password login for EVERYONE while CODER_DISABLE_PASSWORD_AUTH is set (owners too), so the
+    # role turns it on for this one login — a redeploy of the stack, the server restarts twice
+    # (~30 s each, workspaces keep running) — and off again in `always`, login or not.
+    - name: The CLI in the container is logged in?
+      ansible.builtin.command: docker exec coder coder whoami
+      register: _coder_whoami
+      changed_when: false
+      failed_when: false
+
+    - name: Recover the CLI login with the bootstrap admin (password login on for a moment)
+      when: _coder_whoami.rc != 0
+      block:
+        - name: Password login on
+          ansible.builtin.set_fact:
+            coder_password_auth_disabled: false
+
+        - name: Coder stack with password login
+          ansible.builtin.include_role:
+            name: compose_stack
+          vars:
+            stack: coder
+
+        - name: Short session for the bootstrap admin
+          ansible.builtin.uri:
+            url: "http://127.0.0.1:{{ coder_port }}/api/v2/users/login"
+            method: POST
+            body_format: json
+            body: { email: "{{ coder_bootstrap_email }}", password: "{{ coder_bootstrap_password }}" }
+            status_code: [201, 401, 403]
+          register: _coder_pw_login
+          retries: 10
+          delay: 3
+          until: _coder_pw_login.status | default(0) in [201, 401, 403]
+          no_log: true
+
+        - name: Log the CLI in with it (the long-lived token is minted below again)
+          when: _coder_pw_login.status == 201
+          ansible.builtin.shell: |
+            set -euo pipefail
+            docker exec -e TOKEN coder sh -c \
+              'coder login http://localhost:7080 --token "$TOKEN" && rm -f /home/coder/.config/coderv2/ansible-token'
+          args: { executable: /bin/bash }
+          environment:
+            TOKEN: "{{ _coder_pw_login.json.session_token }}"
+          no_log: true
+          changed_when: true
+
+      always:
+        - name: Password login off again
+          ansible.builtin.set_fact:
+            coder_password_auth_disabled: "{{ not (coder_enable_password_auth | bool) }}"
+
+        - name: Coder stack as configured
+          ansible.builtin.include_role:
+            name: compose_stack
+          vars:
+            stack: coder
+
+        - name: Logged in now?
+          ansible.builtin.command: docker exec coder coder whoami
+          register: _coder_whoami_again   # skipped with the block — no rc — hence the default below
+          changed_when: false
+          failed_when: false
+
+    - name: Fail with a hint when it is not
+      ansible.builtin.assert:
+        that: (_coder_whoami_again.rc | default(_coder_whoami.rc)) == 0
+        fail_msg: >-
+          coder has users, but the CLI in the container is not logged in (its home
+          {{ coder_dir }}/server-home lost?) and the bootstrap admin ({{ coder_bootstrap_username }},
+          {{ coder_bootstrap_email }}) could not log in with vault_coder_admin_password
+          (HTTP {{ _coder_pw_login.status | default('-') }}: {{ _coder_pw_login.json.message
+          | default('no message') }}) — password changed in the vault, or the user gone? Log the
+          CLI in with a token of an owner (UI: Account -> Tokens):
+          docker exec -it coder coder login http://localhost:7080 --token <t> --use-token-as-session,
+          then remove the marker /home/coder/.config/coderv2/ansible-token in the container so this
+          role mints its own long-lived token again — see roles/coder/README.md.
+
     - name: Long-lived token for the CLI already set?
       ansible.builtin.command: docker exec coder test -f /home/coder/.config/coderv2/ansible-token
       register: _coder_tok_marker
       changed_when: false
       failed_when: false
 
-    - name: Log the CLI in with a long-lived admin token
+    - name: Mint a long-lived admin token and log the CLI in with it
       when: _coder_tok_marker.rc != 0
       ansible.builtin.shell: |
         set -euo pipefail
         C="docker exec coder coder"
-        TOKEN=$($C tokens create --name ansible --lifetime '{{ coder_token_lifetime }}')
-        $C login http://localhost:7080 --token "$TOKEN"
+        # unique name: `tokens delete` only EXPIRES a token, the row keeps its name — a second
+        # "ansible" is refused ("already exists"); expired ones stay in the DB and do no harm
+        TOKEN=$($C tokens create --name "ansible-$(date -u +%Y%m%d-%H%M%S)" --lifetime '{{ coder_token_lifetime }}')
+        $C login http://localhost:7080 --token "$TOKEN" --use-token-as-session >&2
         docker exec coder touch /home/coder/.config/coderv2/ansible-token
       args: { executable: /bin/bash }
       no_log: true
+      register: _coder_mint
       changed_when: true
+      failed_when: false   # judged below with the secret blanked — no_log would hide the reason
 
-    - name: The CLI in the container is logged in
-      ansible.builtin.command: docker exec coder coder whoami
-      register: _coder_whoami
-      changed_when: false
-      failed_when: false
-
-    - name: Fail with a hint when it is not
+    - name: Minting worked
+      when: _coder_tok_marker.rc != 0
       ansible.builtin.assert:
-        that: _coder_whoami.rc == 0
+        that: _coder_mint.rc == 0
         fail_msg: >-
-          coder has users, but the CLI in the container is not logged in (its home
-          {{ coder_dir }}/server-home lost?). Log it in with a token of an owner:
-          docker exec -it coder coder login http://localhost:7080  — see roles/coder/README.md.
+          minting the CLI token failed (rc {{ _coder_mint.rc }}):
+          {{ (_coder_mint.stderr | default('') ~ ' ' ~ _coder_mint.stdout | default(''))
+             | regex_replace('[A-Za-z0-9_-]{20,}', '<secret>') | trim | truncate(600) }}
 
     # decided ONCE: a block's `when` is evaluated again for every task in it, and the switch
     # below changes coder_password_auth_disabled — the stack task would then be skipped

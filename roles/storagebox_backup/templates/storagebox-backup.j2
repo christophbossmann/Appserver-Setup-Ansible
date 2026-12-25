@@ -159,6 +159,18 @@ PY
     echo "saved the SSH host keys ($(ls /etc/ssh/ssh_host_*_key | wc -l) key(s))"
   fi
 {% endif %}
+{% if storagebox_backup_tls_store | bool %}
+  # Caddy's TLS store: the certificates with their keys and the ACME account (for a CA with
+  # single-use EAB keys — Google Trust Services — the account is what a rebuilt server cannot
+  # get back by itself). roles/box_restore (tls:RESTORE) puts it back before Caddy starts; the
+  # controller-side cert cache (roles/caddy) is then only a fallback.
+  TLS="{{ storagebox_backup_tls_store_dir }}"
+  if [ -d "$TLS/certificates" ]; then
+    tlsdirs=certificates; [ -d "$TLS/acme" ] && tlsdirs="$tlsdirs acme"
+    (umask 077; tar -C "$TLS" -cf "$dir/tls-store.tar" $tlsdirs)
+    echo "saved the TLS store ($(find "$TLS/certificates" -name '*.crt' | wc -l) certificate(s)$([ -d "$TLS/acme" ] && echo ' + ACME account'))"
+  fi
+{% endif %}
   "${RCLONE[@]}" copy "$dir" "$SETS/$stamp" --transfers 4
   "${RCLONE[@]}" check "$dir" "$SETS/$stamp" --one-way 2>&1 | tail -1
   # only now, with the new set safely on the box, drop the sets the windows no longer need

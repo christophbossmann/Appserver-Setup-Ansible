@@ -7,7 +7,7 @@ compose stack can't. Settings: `group_vars/all/coder.yml` (example in the public
 |---|---|
 | prep | host docker gid for the server container (socket access), workspace folders owned by uid 1000 |
 | stack | `compose_stack` with `stack: coder` — server + its own postgres (`coder-postgres`) |
-| bootstrap | first run: admin user (`admin`, password `vault_coder_admin_password`) + a 10-year token for the coder CLI **inside the container**; then `CODER_DISABLE_PASSWORD_AUTH=true` (OIDC only, switch: `coder_enable_password_auth`, default false) |
+| bootstrap | first run: admin user (`admin`, password `vault_coder_admin_password`) + a 10-year token for the coder CLI **inside the container** (`coder tokens create --name ansible-<timestamp>`, the session file *is* the token); then `CODER_DISABLE_PASSWORD_AUTH=true` (OIDC only, switch: `coder_enable_password_auth`, default false). A CLI that lost its login is recovered by the role itself: password login on for one API login of `admin` (the server restarts twice, workspaces keep running), fresh token minted, password login off again |
 | owners | `coder_owners` created as OIDC accounts + role owner (Authentik group/role sync is Premium) |
 | templates | `stacks/coder/templates/<name>/` pushed when its files or variables changed: `docker-dev` (workspace container + optional postgres sidecar), `docker-compose-dev` (Docker inside via Sysbox, for projects run with `docker compose`; needs `sysbox_enabled`) |
 | cleanup | daily timer removes folders of deleted workspaces after `coder_deleted_keep_days` |
@@ -160,8 +160,16 @@ app (or run `claude` in a terminal), log in with the claude.ai subscription, ans
 
 ## Break-glass
 
-- CLI in the container lost its login (server home gone, DB kept): create a token as an owner in
-  the UI (Account → Tokens) and `docker exec -it coder coder login http://localhost:7080 --token <t>`.
+- CLI in the container lost its login (server home gone, DB kept): nothing to do, the role logs
+  it in again with the bootstrap admin's password — Coder refuses password login for everyone
+  (owners too) while it is off, so the role redeploys the stack with it on, logs in over
+  `/api/v2/users/login`, mints a fresh 10-year token and redeploys with it off (two server
+  restarts of ~30 s, workspaces keep running). Only if that fails too (password changed): create
+  a token as an owner in the UI (Account → Tokens, a
+  short lifetime is enough), `docker exec -it coder coder login http://localhost:7080 --token <t>
+  --use-token-as-session` (without the flag the CLI only mints a short-lived session from the
+  token), then `docker exec coder rm -f /home/coder/.config/coderv2/ansible-token` so the next run
+  mints a fresh 10-year token and logs in with it.
 - No owner can log in (Authentik down, OIDC broken): run the role with
   `-e coder_enable_password_auth=true`, log in as `admin` with `vault_coder_admin_password`, fix,
   run the role again without it (password login off again).

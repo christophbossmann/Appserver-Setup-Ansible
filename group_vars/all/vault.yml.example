@@ -21,6 +21,10 @@ vault_gts_dev_eab_key_id: "CHANGEME-dev-key-id"
 vault_gts_dev_eab_mac_key: "CHANGEME-dev-b64-mac-key"
 vault_gts_prod_eab_key_id: "CHANGEME-prod-key-id"
 vault_gts_prod_eab_mac_key: "CHANGEME-prod-b64-mac-key"
+# a further environment on an existing machine (e.g. the TEST environment on the DEV VM)
+# gets its own account as well: `gcloud publicca external-account-keys create`
+vault_gts_test_eab_key_id: "CHANGEME-test-key-id"
+vault_gts_test_eab_mac_key: "CHANGEME-test-b64-mac-key"
 
 # --- Admin user (group_vars/all/users.yml sets the name; host_vars consume) ---
 # Salt must be a FIXED random string (e.g. `openssl rand -hex 8`): a random

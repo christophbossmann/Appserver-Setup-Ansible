@@ -1,0 +1,161 @@
+---
+# dr-canary.yml, -e canary=cleanup: remove the canary data set again — after the drill, or after
+# a seed that stopped halfway. Works by naming convention, not by the record: Immich assets of
+# device "dr-canary" and albums "DR-Canary *", the Nextcloud user, Authentik user + "dr-canary-*"
+# groups, Headscale users "dr-canary-*". The record on the controller is removed at the end.
+
+# ---- immich ---------------------------------------------------------------------------------
+- name: Cleanup — Immich
+  when: _has_immich | bool
+  block:
+    - name: Immich — log in as the local admin
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/auth/login"
+        method: POST
+        body_format: json
+        body: { email: "{{ immich_admin_email }}", password: "{{ vault_immich_admin_password }}" }
+        status_code: [201]
+      register: _cc_im_login
+      no_log: true
+
+    - name: Immich — the canary device's assets
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/search/metadata"
+        method: POST
+        headers: { Authorization: "Bearer {{ _cc_im_login.json.accessToken }}" }
+        body_format: json
+        body: { deviceId: "dr-canary", size: 1000 }
+        status_code: [200]
+      register: _cc_im_search
+      no_log: true
+
+    - name: Immich — delete them (force = no trash)
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/assets"
+        method: DELETE
+        headers: { Authorization: "Bearer {{ _cc_im_login.json.accessToken }}" }
+        body_format: json
+        body: { ids: "{{ _cc_im_search.json.assets['items'] | map(attribute='id') | list }}", force: true }
+        status_code: [204]
+      when: _cc_im_search.json.assets['items'] | length > 0
+      no_log: true
+
+    - name: Immich — the canary albums
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/albums"
+        headers: { Authorization: "Bearer {{ _cc_im_login.json.accessToken }}" }
+        status_code: [200]
+      register: _cc_im_albums
+      no_log: true
+
+    - name: Immich — delete them
+      ansible.builtin.uri:
+        url: "{{ _immich }}/api/albums/{{ item.id }}"
+        method: DELETE
+        headers: { Authorization: "Bearer {{ _cc_im_login.json.accessToken }}" }
+        status_code: [200, 204]
+      loop: "{{ _cc_im_albums.json | selectattr('albumName', 'match', '^DR-Canary ') | list }}"
+      loop_control: { label: "{{ item.albumName }}" }
+      no_log: true
+
+    - name: Immich — removed
+      ansible.builtin.debug:
+        msg: >-
+          Immich: {{ _cc_im_search.json.assets['items'] | length }} asset(s),
+          {{ _cc_im_albums.json | selectattr('albumName', 'match', '^DR-Canary ') | list | length }} album(s) removed.
+
+# ---- nextcloud ------------------------------------------------------------------------------
+- name: Cleanup — Nextcloud
+  when: _has_nextcloud | bool
+  block:
+    - name: Nextcloud — delete the canary user (takes files, shares, calendar, address book with it)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if docker exec -u www-data nextcloud php occ user:info {{ canary_user }} >/dev/null 2>&1; then
+          docker exec -u www-data nextcloud php occ user:delete {{ canary_user }} >/dev/null
+          echo removed
+        else
+          echo absent
+        fi
+      args: { executable: /bin/bash }
+      register: _cc_nc
+      changed_when: _cc_nc.stdout == 'removed'
+
+    - name: Nextcloud — removed
+      ansible.builtin.debug:
+        msg: "Nextcloud: user {{ canary_user }} {{ _cc_nc.stdout }}."
+
+# ---- authentik ------------------------------------------------------------------------------
+- name: Cleanup — Authentik
+  when: _has_authentik | bool
+  block:
+    - name: Authentik — the canary user
+      ansible.builtin.uri:
+        url: "{{ _ak }}/api/v3/core/users/?username={{ canary_user }}"
+        headers: { Authorization: "Bearer {{ vault_authentik_bootstrap_token }}" }
+        status_code: [200]
+      register: _cc_ak_users
+      no_log: true
+
+    - name: Authentik — delete
+      ansible.builtin.uri:
+        url: "{{ _ak }}/api/v3/core/users/{{ item.pk }}/"
+        method: DELETE
+        headers: { Authorization: "Bearer {{ vault_authentik_bootstrap_token }}" }
+        status_code: [204]
+      loop: "{{ _cc_ak_users.json.results }}"
+      loop_control: { label: "{{ item.username }}" }
+      no_log: true
+
+    - name: Authentik — the canary groups
+      ansible.builtin.uri:
+        url: "{{ _ak }}/api/v3/core/groups/?search=dr-canary-"
+        headers: { Authorization: "Bearer {{ vault_authentik_bootstrap_token }}" }
+        status_code: [200]
+      register: _cc_ak_groups
+      no_log: true
+
+    - name: Authentik — delete
+      ansible.builtin.uri:
+        url: "{{ _ak }}/api/v3/core/groups/{{ item.pk }}/"
+        method: DELETE
+        headers: { Authorization: "Bearer {{ vault_authentik_bootstrap_token }}" }
+        status_code: [204]
+      loop: "{{ _cc_ak_groups.json.results | selectattr('name', 'match', '^dr-canary-') | list }}"
+      loop_control: { label: "{{ item.name }}" }
+      no_log: true
+
+    - name: Authentik — removed
+      ansible.builtin.debug:
+        msg: >-
+          Authentik: {{ _cc_ak_users.json.results | length }} user(s),
+          {{ _cc_ak_groups.json.results | selectattr('name', 'match', '^dr-canary-') | list | length }} group(s) removed.
+
+# ---- headscale (controller) -----------------------------------------------------------------
+- name: Cleanup — Headscale
+  when: _has_headscale | bool
+  block:
+    - name: Headscale — destroy the canary users (their pre-auth keys go with them)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        n=0
+        for id in $(docker exec headscale headscale users list -o json | python3 -c 'import json,sys; print(" ".join(str(u["id"]) for u in (json.load(sys.stdin) or []) if u["name"].startswith("dr-canary-")))'); do
+          docker exec headscale headscale users destroy -i "$id" --force >/dev/null
+          n=$((n+1))
+        done
+        echo "$n"
+      args: { executable: /bin/bash }
+      register: _cc_hs
+      changed_when: _cc_hs.stdout != '0'
+
+    - name: Headscale — removed
+      ansible.builtin.debug:
+        msg: "Headscale: {{ _cc_hs.stdout }} user(s) removed."
+
+# ---- the record -----------------------------------------------------------------------------
+- name: Cleanup — the record on the controller
+  ansible.builtin.file:
+    path: "{{ canary_file }}"
+    state: absent
+  delegate_to: localhost
+  become: false

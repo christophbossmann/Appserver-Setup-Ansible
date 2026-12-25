@@ -8,6 +8,9 @@
 #     -e restore_confirm=YES --ask-vault-pass
 #
 # restore_apps      <app>:<MODE>, comma-separated, no spaces; an app not listed is left alone.
+#   all:<MODE>          every app this host has (github_runner only on a host with github_runners)
+#                       in that mode; an explicit <app>:<MODE> next to it wins for that app:
+#                       all:RESTORE,nextcloud:FRESH — the full disaster recovery is all:RESTORE
 #   immich:FRESH        the old folder on the box is renamed aside, immich starts empty
 #   immich:RESTORE      the originals are used where they are; database + thumbnails from the
 #                       dump set; photos newer than the dump are imported again
@@ -37,6 +40,13 @@
 #   ssh_host_keys:RESTORE the server's SSH host keys from the dump set (ssh-host-keys.tar) over
 #                       the fresh install's, sshd restarted — the SAME identity towards every
 #                       client; a client that accepted the fresh key: ssh-keygen -R <host>
+#   tls:FRESH           nothing to do — Caddy issues new certificates (a CA with single-use EAB
+#                       keys — Google Trust Services — then needs a fresh EAB key in the vault)
+#   tls:RESTORE         Caddy's TLS store from the dump set (tls-store.tar), put back before
+#                       Caddy starts: the ACME account always, the certificates only while every
+#                       one of them is still valid (else Caddy re-issues with the restored
+#                       account) — nothing on the controller (its cert cache) is needed. A store
+#                       that already holds certificates only with restore_force.
 # restore_dump_set  YYYYmmdd-HHMMSS of a dump set on the box; empty = the newest
 # restore_identity_from  the identity apps (headscale, github_runner, ssh_host_keys) are put back
 #                   only from this host's own set (file set-host in the set): another host with
@@ -67,4 +77,6 @@ restore_identity_from: ""
 restore_immich_reimport_orphans: true
 
 box_restore_state_dir: /var/lib/box-restore
+# where tls:RESTORE leaves the set's TLS store for roles/caddy (runs later, owns the caddy user)
+box_restore_tls_stage: "{{ box_restore_state_dir }}/tls-store"
 box_restore_work_dir: "{{ backup_dump_dir | default('/opt/backups') }}/box-restore"

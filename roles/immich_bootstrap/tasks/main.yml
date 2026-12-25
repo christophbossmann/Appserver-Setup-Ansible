@@ -38,6 +38,13 @@
     - immich_admin_bootstrap | default(true) | bool
     - not ansible_check_mode
 
+# By hand, any time: -e immich_queue_missing_thumbs=true (the restore does it by itself)
+- name: Immich — generate missing thumbnails (on request)
+  when:
+    - immich_queue_missing_thumbs | default(false) | bool
+    - not ansible_check_mode
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/immich_queue_missing_thumbs.yml"
+
 - name: Immich admin bootstrap result
   ansible.builtin.debug:
     msg: >-

@@ -36,7 +36,7 @@
 # its assets in Immich, the users in Nextcloud / Authentik / Headscale.
 - import_playbook: ../preflight-ssh-agent.yml
 
-- name: "TEST: DR canary — {{ canary | default('(set -e canary=seed|verify)') }}"
+- name: "TEST: DR canary — {{ canary | default('(set -e canary=seed|verify|cleanup)') }}"
   hosts: servers
   become: true
   vars:
@@ -59,8 +59,8 @@
   tasks:
     - name: Mode
       ansible.builtin.assert:
-        that: canary in ['seed', 'verify']
-        fail_msg: "-e canary=seed (plant the data set) or -e canary=verify (check it after the restore)"
+        that: canary in ['seed', 'verify', 'cleanup']
+        fail_msg: "-e canary=seed (plant the data set), -e canary=verify (check it after the restore) or -e canary=cleanup (remove it again)"
 
     - name: Scratch dir on the host
       ansible.builtin.file:

@@ -180,7 +180,9 @@
     mode: "0644"
     content: |
       [Unit]
-      After=network-online.target tailscaled.service
+      # docker.service: the metrics listener binds the docker0 address (caddy_metrics_bind),
+      # which exists only once dockerd is up — started earlier, Caddy fails its first bind
+      After=network-online.target tailscaled.service docker.service
       Wants=network-online.target
       # No start limit ON PURPOSE: a limit is a cliff — once hit, systemd
       # NEVER retries again (until manual reset-failed). Unattended failures
@@ -862,12 +864,19 @@
     - (caddy_missing_bind_ifaces | default([]) | length) > 0
     - (item.caddy_bind_interfaces | default([]) | intersect(caddy_missing_bind_ifaces) | length) > 0
 
-# Restore the cached cert store BEFORE Caddy starts, so a wiped/rebuilt host reuses its
-# still-valid trusted certs instead of re-issuing (dodges the CA rate limit). No-op unless
-# restore_cached_ssl_certificates=true and every cached cert is unexpired.
+# A rebuilt host gets its TLS store back BEFORE Caddy starts — first choice the Storage Box
+# restore set (roles/box_restore, tls:RESTORE: staged on the host, nothing on the controller
+# needed), else the controller-side cert cache (restore_cached_ssl_certificates, every cached cert
+# unexpired). Either way Caddy reuses its certificates and ACME account instead of re-issuing
+# (CA rate limits, single-use EAB keys).
+- name: Install the TLS store from the Storage Box restore set (staged by roles/box_restore)
+  ansible.builtin.import_tasks: cert_store_from_box.yml
+
 - name: Restore cached certificates from the controller
   ansible.builtin.import_tasks: cert_cache_restore.yml
-  when: restore_cached_ssl_certificates | bool
+  when:
+    - restore_cached_ssl_certificates | bool
+    - not (_caddy_store_from_box | default(false))
 
 - name: Deploy Caddyfile
   ansible.builtin.template:

@@ -15,8 +15,9 @@ live in [README.md](README.md) — this is just the path.
   domain onboarded; for internal routes a [Tailscale](https://tailscale.com) account.
 - An SSH keypair for the admin user. The private key stays in `~/.ssh/` on the
   controller; copy ONLY its public half into the private config dir as
-  `../ansible-private/ssh_pubkeys/<admin_user>_key.pub` (same file name as in `~/.ssh/`; the name comes from `admin_user` in
-  `group_vars/all/users.yml`). Playbooks read public keys exclusively from
+  `../ansible-private/ssh_pubkeys/<admin_user>_key.pub` (the name comes from `admin_user` in
+  `group_vars/all/users.yml`; more devices = more files `<admin_user>_<device>.pub`, every
+  `<admin_user>_*.pub` is deployed, deleting a file revokes that key). Playbooks read public keys exclusively from
   `ssh_pubkeys/` — never from `~/.ssh/`, where the private keys sit next to them.
 
 ## 1. Bootstrap the host (one-time)
@@ -40,7 +41,7 @@ relative to the inventory:
 ├── inventory.ini
 ├── group_vars/all/<name>.yml    # from group_vars/all/<name>.yml.example here
 ├── host_vars/<your_host>.yml
-└── ssh_pubkeys/<admin_user>_key.pub
+└── ssh_pubkeys/<admin_user>_key.pub   # + <admin_user>_<device>.pub per further device
 ```
 
 ```bash

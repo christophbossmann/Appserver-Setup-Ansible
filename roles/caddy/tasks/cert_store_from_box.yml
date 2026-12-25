@@ -1,0 +1,68 @@
+---
+# The TLS store from the Storage Box restore set (roles/box_restore, tls:RESTORE): staged by its
+# prepare phase, installed here BEFORE Caddy starts, now that the package has created the caddy
+# user. Subtrees: acme/ (the ACME account — for a CA with single-use EAB keys this is what a
+# rebuilt server cannot get back by itself) and certificates/ (only if the set's were all still
+# valid). With it in place the controller-side cert cache (cert_cache_restore.yml) is not consulted.
+
+- name: Staged TLS store from the restore set?
+  ansible.builtin.stat:
+    path: "{{ caddy_box_tls_stage }}"
+  register: _caddy_box_stage
+
+- name: Install the restore set's TLS store
+  when: _caddy_box_stage.stat.exists and not ansible_check_mode
+  block:
+    - name: Which subtrees the set brought
+      ansible.builtin.stat:
+        path: "{{ caddy_box_tls_stage }}/{{ item }}"
+      loop: [acme, certificates]
+      register: _caddy_box_subtrees
+
+    - name: Store directory
+      ansible.builtin.file:
+        path: "{{ caddy_acme_cert_store }}"
+        state: directory
+        owner: "{{ caddy_user }}"
+        group: "{{ caddy_user }}"
+        mode: "0700"
+
+    - name: Subtrees into the store
+      ansible.builtin.copy:
+        src: "{{ caddy_box_tls_stage }}/{{ item.item }}/"
+        dest: "{{ caddy_acme_cert_store }}/{{ item.item }}/"
+        remote_src: true
+        owner: "{{ caddy_user }}"
+        group: "{{ caddy_user }}"
+        mode: preserve
+      loop: "{{ _caddy_box_subtrees.results }}"
+      loop_control: { label: "{{ item.item }}" }
+      when: item.stat.exists
+      notify: Restart caddy
+
+    - name: Owned by the Caddy user
+      ansible.builtin.file:
+        path: "{{ caddy_acme_cert_store }}/{{ item.item }}"
+        state: directory
+        owner: "{{ caddy_user }}"
+        group: "{{ caddy_user }}"
+        recurse: true
+      loop: "{{ _caddy_box_subtrees.results }}"
+      loop_control: { label: "{{ item.item }}" }
+      when: item.stat.exists
+
+    - name: Staging dir consumed
+      ansible.builtin.file:
+        path: "{{ caddy_box_tls_stage }}"
+        state: absent
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: >-
+          TLS store from the restore set installed into {{ caddy_acme_cert_store }}
+          ({{ _caddy_box_subtrees.results | selectattr('stat.exists') | map(attribute='item') | join(' + ') }})
+          — Caddy reuses it; the controller's cert cache is not consulted.
+
+    - name: Remember it for this run
+      ansible.builtin.set_fact:
+        _caddy_store_from_box: true

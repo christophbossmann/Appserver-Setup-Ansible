@@ -12,7 +12,9 @@
 
 # Bootstrap admin (password user, password from the vault). The CLI in the container keeps a
 # long-lived token of it. Password login is off afterwards (coder_enable_password_auth: false) —
-# break-glass: -e coder_enable_password_auth=true, log in as admin, fix, run again.
+# break-glass: -e coder_enable_password_auth=true, log in as admin, fix, run again. A CLI that
+# lost its login is recovered by the role itself with this admin (password login on for one
+# login, then off again — the server restarts twice).
 coder_bootstrap_username: admin
 coder_bootstrap_password: "{{ vault_coder_admin_password | default('') }}"
 coder_enable_password_auth: false
