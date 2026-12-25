@@ -15,7 +15,7 @@ grafana_admin_password: "{{ vault_grafana_admin_password }}"
 grafana_oidc_enabled: true
 grafana_root_url: "https://{{ svc_edge_host['grafana'] }}"   # leitet aus caddy_services-Profil ab (internal -> .int, external -> public); Profil ist die EINE Stelle
 grafana_oidc_name: "Authentik"
-grafana_oidc_client_id: "grafana"
+grafana_oidc_client_id: "grafana{{ authentik_client_suffix }}"   # slug/client_id in the Authentik this host uses (satellite: grafana-dev)
 grafana_oidc_client_secret: "{{ vault_authentik_oauth_grafana_secret }}"
 grafana_oidc_scopes: "openid email profile"
 grafana_oidc_auth_url: "{{ authentik_oidc_issuer_base }}/authorize/"

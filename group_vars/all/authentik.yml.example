@@ -17,8 +17,23 @@ authentik_postgres_image: "postgres:16-alpine"
 # (5432=shared, 5434=business). Empty = not published.
 authentik_postgres_port: 5435
 
+# === Which Authentik this host uses (the setup profile decides) ===
+# prod_setup: its own (default). dev_setup: PROD's — the host runs NO Authentik of its own (the
+# stack is retired, its data stays) and registers its apps in the controller's Authentik via
+# roles/authentik_satellite: blueprint satellite-<global_host>.yaml there, every name/slug/
+# client_id with authentik_client_suffix (e.g. coder-dev), and a goauthentik/proxy outpost of
+# its own on this host for Caddy's forward_auth. Own Authentik on such a host again: set
+# authentik_controller: "{{ inventory_hostname }}" + authentik: external in caddy_services.
+authentik_controller: "{{ inventory_hostname }}"
+authentik_local: "{{ authentik_controller == inventory_hostname }}"
+# Hostname of the Authentik this host uses (its own or the controller's edge host).
+authentik_edge_host: "{{ hostvars[authentik_controller].svc_edge_host['authentik'] }}"
+# Suffix on this host's names in a SHARED Authentik: '' locally, else -<first label of
+# global_host> (dev.<domain> -> -dev). Apps use it in their client_id/issuer (coder, grafana, …).
+authentik_client_suffix: "{{ '' if authentik_local | bool else '-' ~ (global_host.split('.') | first) }}"
+
 # === Public URL ===
-authentik_public_url: "https://{{ svc_edge_host['authentik'] }}"
+authentik_public_url: "https://{{ authentik_edge_host }}"
 
 # === Host bind (loopback; Caddy fronts it at authentik.<global_host>) ===
 authentik_http_port: 9000
@@ -43,6 +58,8 @@ authentik_templates_dir:  "{{ data_root_authentik }}/templates"
 # roles/authentik_bootstrap (a blueprint can't expose it).
 authentik_ldap_enabled: true
 authentik_ldap_image: "ghcr.io/goauthentik/ldap:{{ authentik_version }}"
+# Proxy outpost of a host that uses ANOTHER host's Authentik (stacks/authentik_outpost) — same line.
+authentik_proxy_image: "ghcr.io/goauthentik/proxy:{{ authentik_version }}"
 authentik_ldap_bind_port: 3389
 authentik_ldap_bind_port_ssl: 6636
 authentik_ldap_outpost_name: "LDAP"
@@ -405,7 +422,7 @@ authentik_oauth_apps:
       - "https://{{ svc_edge_host.get('pgadmin', '') }}/oauth2/authorize"
 
 # Base of Authentik's OIDC endpoints (apps derive authorize/token/userinfo from it).
-authentik_oidc_issuer_base: "https://{{ svc_edge_host['authentik'] }}/application/o"
+authentik_oidc_issuer_base: "https://{{ authentik_edge_host }}/application/o"
 
 # === Avatars (declarative profile photos) ===
 # Avatar MODE only (tenant-wide): attributes.picture with initials fallback; the

@@ -1,0 +1,31 @@
+---
+# authentik_satellite — one Authentik for several hosts (authentik_controller, setup profile).
+#
+# A host either runs its OWN Authentik (authentik_local) or uses another host's — the
+# CONTROLLER (authentik_controller). Both sides of that are this role:
+#   controller : renders a blueprint satellite-<global_host>.yaml for EVERY inventory host that
+#                uses this Authentik, from THAT host's variables (apps, hostnames, suffix) —
+#                so a rebuilt controller gets them back without a run of the satellite. A host
+#                that left (own Authentik again) gets the same file with state: absent, so its
+#                objects go away. A host missing from the inventory (commented out) is not
+#                touched: its file stays.
+#   satellite  : writes its own file on the controller too (delegated), so app changes land at
+#                once, reads the token of its outpost over the controller's API and runs the
+#                outpost as a goauthentik/proxy container (stacks/authentik_outpost) on the
+#                loopback port the embedded outpost used to have — Caddy's forward_auth target
+#                (caddy_authentik_outpost) stays the same.
+# Variables (group_vars/all/authentik.yml): authentik_controller, authentik_local,
+# authentik_edge_host, authentik_client_suffix, authentik_proxy_image.
+
+# The controller's blueprint folder (the authentik stack mounts it at /blueprints/custom).
+authentik_satellite_blueprints_dir: "{{ compose_stack_base_dir | default('/opt') }}/authentik/blueprints"
+
+# This host's names in the controller's Authentik (file + outpost).
+authentik_satellite_name: "satellite-{{ global_host }}"
+
+# Where the outpost container keeps its token (env file, 0600; stacks/authentik_outpost).
+authentik_outpost_dir: "{{ compose_stack_base_dir | default('/opt') }}/authentik-outpost"
+
+# Loopback port of the proxy outpost on the satellite = the port the embedded outpost had, so
+# caddy_authentik_outpost (roles/caddy) needs no change.
+authentik_outpost_port: "{{ authentik_http_port | default(9000) }}"

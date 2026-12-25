@@ -145,6 +145,15 @@ net use Z: https://webdav-immich.int.<host>/ /user:<authentik-user> *  # * = fre
 After the first successful login it's fast (rclone caches the auth result; each LDAP
 bind otherwise runs the full auth flow, ~2–3 s — visible as `took-ms` in the log).
 
+## One Authentik for several hosts (satellites)
+
+A host can use **another host's** Authentik instead of its own (`authentik_controller`, setup
+profile; dev_setup → PROD). Its apps are rendered into this instance as
+`blueprints/satellite-<global_host>.yaml` — same entry macros (`_apps.yaml.j2`), every
+name/slug/client_id with the satellite's suffix (`coder-dev`), its forward-auth providers bound
+to an outpost of its own that runs as a `goauthentik/proxy` container on the satellite. See
+`roles/authentik_satellite/README.md`.
+
 ## Notes
 
 - `vault_authentik_secret_key` signs sessions/tokens — **never change it** on a

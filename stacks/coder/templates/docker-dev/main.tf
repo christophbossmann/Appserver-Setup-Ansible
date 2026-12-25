@@ -272,6 +272,31 @@ resource "coder_agent" "main" {
     # Claude's folder is always ~/work (its conversations, trust and memory are per folder and
     # must survive a repository change); the project lives in ~/work/<repo>.
     mkdir -p "${local.claude_dir}"
+    # Trust ~/work in advance: on the first start in a folder it has not seen, Claude Code asks
+    # "Trust this folder?" with "No, exit" preselected — a fresh workspace would need a terminal
+    # with arrow keys (the phone's keyboard has none). Set the flag Claude Code itself writes on
+    # "Yes", once, while no claude runs (it rewrites ~/.claude.json on exit).
+    if ! pgrep -x claude >/dev/null 2>&1; then
+      python3 - "${local.claude_dir}" <<'PY'
+    import json, os, sys
+    p = os.path.expanduser("~/.claude.json")
+    try:
+        d = json.load(open(p))
+    except FileNotFoundError:
+        d = {}
+    except ValueError:
+        sys.exit(0)   # unreadable: not ours to repair
+    pr = d.setdefault("projects", {}).setdefault(sys.argv[1], {})
+    if not pr.get("hasTrustDialogAccepted"):
+        pr["hasTrustDialogAccepted"] = True
+        tmp = p + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(d, f, indent=2)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, p)
+        print("Claude Code: " + sys.argv[1] + " trusted in advance (no dialog on the first start)")
+    PY
+    fi
     # One-time move from the layout of older template versions (project in ~/<repo>): the folder
     # goes to ~/work/<repo>, Claude's per-folder state of ~/<repo> merges into ~/work's (sessions
     # are independent files; --continue picks the newest). Only when the new place is still free.

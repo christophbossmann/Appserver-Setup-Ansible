@@ -1,0 +1,26 @@
+# Authentik proxy outpost on a host that uses ANOTHER host's Authentik (roles/authentik_satellite).
+# Managed by Ansible (compose_stack). Same image line as the controller's Authentik
+# (authentik_proxy_image follows authentik_version). Talks to the controller over its PUBLIC
+# URL (https, through the controller's Caddy) — not over the tailnet, so the policy "DEV and
+# PROD never reach each other" stays as it is; the outpost is an ordinary https client.
+#
+# Token: outpost.env (AUTHENTIK_TOKEN), written by roles/authentik_satellite after the outpost
+# exists in the controller's Authentik. Without the file the container waits (required: false)
+# and is recreated by the role once the token is there.
+name: authentik-outpost
+
+services:
+  proxy:
+    image: {{ authentik_proxy_image }}
+    container_name: authentik-outpost
+    restart: unless-stopped
+    env_file:
+      - path: outpost.env
+        required: false
+    environment:
+      AUTHENTIK_HOST: "{{ authentik_public_url }}"
+      AUTHENTIK_INSECURE: "false"
+    ports:
+      # Loopback only — Caddy (a host process) is the only client: forward_auth + the
+      # /outpost.goauthentik.io/* callback paths of every forward-auth site on this host.
+      - "127.0.0.1:{{ authentik_outpost_port | default(9000) }}:9000"

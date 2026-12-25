@@ -1,0 +1,69 @@
+---
+# Controller side: the satellites' blueprints, rendered from THEIR hostvars.
+
+# Present: every other inventory host whose authentik_controller is this host.
+# Gone: a host whose file is here but whose authentik_controller is no longer this host
+# (it runs its own Authentik again, or moved to prod_setup) -> state: absent for its objects.
+- name: Satellite blueprints already here
+  ansible.builtin.find:
+    paths: "{{ authentik_satellite_blueprints_dir }}"
+    patterns: "satellite-*.yaml"
+  register: _aks_existing
+
+- name: Hosts that use this Authentik / hosts that left it
+  ansible.builtin.set_fact:
+    _aks_present: >-
+      {%- set out = [] -%}
+      {%- for h in groups['all'] if h != inventory_hostname
+            and (hostvars[h].authentik_controller | default(h)) == inventory_hostname -%}
+        {%- set _ = out.append(h) -%}
+      {%- endfor -%}
+      {{ out }}
+    _aks_gone: >-
+      {%- set files = _aks_existing.files | map(attribute='path') | map('basename') | list -%}
+      {%- set out = [] -%}
+      {%- for h in groups['all'] if h != inventory_hostname
+            and (hostvars[h].authentik_controller | default(h)) != inventory_hostname
+            and hostvars[h].global_host is defined
+            and ('satellite-' ~ hostvars[h].global_host ~ '.yaml') in files -%}
+        {%- set _ = out.append(h) -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: Satellite blueprint of each host that uses this Authentik
+  ansible.builtin.template:
+    src: "{{ role_path }}/../../stacks/authentik/blueprints/satellite.yaml.j2"
+    dest: "{{ authentik_satellite_blueprints_dir }}/satellite-{{ hostvars[item].global_host }}.yaml"
+    owner: root
+    group: root
+    mode: "0644"
+  vars:
+    sat_host: "{{ item }}"
+    sat_state: present
+  loop: "{{ _aks_present }}"
+  register: _aks_present_files
+
+- name: Satellite blueprint of each host that left this Authentik (objects removed)
+  ansible.builtin.template:
+    src: "{{ role_path }}/../../stacks/authentik/blueprints/satellite.yaml.j2"
+    dest: "{{ authentik_satellite_blueprints_dir }}/satellite-{{ hostvars[item].global_host }}.yaml"
+    owner: root
+    group: root
+    mode: "0644"
+  vars:
+    sat_host: "{{ item }}"
+    sat_state: absent
+  loop: "{{ _aks_gone }}"
+  register: _aks_gone_files
+
+# Authentik's discovery picks a changed file up by itself, but only hourly — apply it now.
+- name: Apply the changed satellite blueprints now
+  ansible.builtin.command: docker exec authentik-worker ak apply_blueprint /blueprints/custom/satellite-{{ hostvars[item.item].global_host }}.yaml
+  loop: "{{ (_aks_present_files.results + _aks_gone_files.results) | select('changed') | list }}"
+  loop_control: { label: "{{ item.item }}" }   # item = the registered template result (no `dest` in check mode)
+  register: _aks_apply
+  retries: 6
+  delay: 10
+  until: _aks_apply.rc == 0
+  changed_when: true
+  when: not ansible_check_mode

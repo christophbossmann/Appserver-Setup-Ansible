@@ -60,8 +60,8 @@ komodo_enable_new_users: true
 # (registered in authentik_oauth_apps). OIDC users come in without permissions —
 # grant them in Komodo (Settings -> Users); no group->role mapping in Komodo.
 komodo_oidc_enabled: true
-komodo_oidc_provider: "{{ authentik_oidc_issuer_base }}/komodo/"
-komodo_oidc_client_id: "komodo"
+komodo_oidc_provider: "{{ authentik_oidc_issuer_base }}/komodo{{ authentik_client_suffix }}/"
+komodo_oidc_client_id: "komodo{{ authentik_client_suffix }}"
 komodo_oidc_client_secret: "{{ vault_authentik_oauth_komodo_secret }}"
 # Auto-register the local Periphery on first Core startup.
 # first_server_address must be reachable from the Core container.

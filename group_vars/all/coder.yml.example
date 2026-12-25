@@ -35,8 +35,10 @@ coder_wildcard_access_url: "*.{{ svc_edge_host.get('coder_envs', '') }}"
 # bootstrap admin exists: roles/coder creates it (admin / vault_coder_admin_password) and logs
 # the coder CLI inside the container in with a long-lived token of it — that is how Ansible
 # manages owners and templates afterwards. Break-glass: -e coder_enable_password_auth=true.
-coder_oidc_issuer: "https://{{ svc_edge_host.get('authentik', '') }}/application/o/coder/"
-coder_oidc_client_id: coder
+# Issuer + client_id follow the Authentik this host USES (authentik_controller): on a satellite
+# (e.g. DEV on PROD's Authentik) the slug/client_id carry authentik_client_suffix ("coder-dev").
+coder_oidc_issuer: "{{ authentik_oidc_issuer_base }}/coder{{ authentik_client_suffix }}/"
+coder_oidc_client_id: "coder{{ authentik_client_suffix }}"
 coder_oidc_client_secret: "{{ vault_authentik_oauth_coder_secret | default('') }}"
 coder_oidc_sign_in_text: "Login with Authentik"
 
@@ -104,7 +106,7 @@ coder_playwright_mcp_image: "mcr.microsoft.com/playwright/mcp:v0.0.83"
 coder_oidc_apps: []
 #  - { name: myproj, owner: christoph, workspace: myproj, port: 4000, access_groups: [coder-users] }
 # In the workspace: $OIDC_ISSUER_BASE + <client_id>/ = the issuer (discovery under it).
-coder_oidc_issuer_base: "https://{{ svc_edge_host.get('authentik', '') }}/application/o/"
+coder_oidc_issuer_base: "{{ authentik_oidc_issuer_base }}/"
 authentik_oauth_apps_extra: >-
   {%- set out = [] -%}
   {%- for a in coder_oidc_apps | default([]) -%}

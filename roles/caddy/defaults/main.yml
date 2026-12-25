@@ -254,7 +254,8 @@ proxy_routes: []
 # `caddy_forward_auth: true`, the caddy role wraps its site in an Authentik
 # forward_auth gate pointing at the server's EMBEDDED outpost (this address).
 # Authentik (stacks/authentik) publishes on the host loopback, so Caddy — a host
-# process — reaches it here.
+# process — reaches it here. On a host that uses ANOTHER host's Authentik the
+# goauthentik/proxy outpost of roles/authentik_satellite listens on the same port.
 #   - Protects BROWSER access only. NEVER set it on API/webhook paths
 #     (immich mobile/API, supabase /rest+/auth, n8n /webhook) — they would break.
 #   - WebDAV clients can't do interactive SSO — keep those on basic_auth.

@@ -19,11 +19,11 @@ pgadmin_password: "{{ vault_pgadmin_password }}"
 # default — widen via authentik_oauth_apps[].admins_only when you add more users).
 # Callback: https://pgadmin.<internal_host>/oauth2/authorize
 pgadmin_oauth_enabled: true
-pgadmin_oauth_client_id: "pgadmin"
+pgadmin_oauth_client_id: "pgadmin{{ authentik_client_suffix }}"
 pgadmin_oauth_client_secret: "{{ vault_authentik_oauth_pgadmin_secret }}"
 pgadmin_oauth_display_name: "Authentik"
 pgadmin_oauth_auto_create_user: true
-pgadmin_oauth_metadata_url: "{{ authentik_oidc_issuer_base }}/pgadmin/.well-known/openid-configuration"
+pgadmin_oauth_metadata_url: "{{ authentik_oidc_issuer_base }}/pgadmin{{ authentik_client_suffix }}/.well-known/openid-configuration"
 
 # === Extra docker networks so pgAdmin reaches the OTHER stacks' dedicated
 # Postgres instances (registered in configs/servers.json). Each is a stack's

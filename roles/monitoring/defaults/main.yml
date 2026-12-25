@@ -258,7 +258,7 @@ monitoring_alert_security_pending_days: 3        # info: security updates pendin
 # security boundary (identity, VPN control, public DNS, public routes) and apps whose CLIENTS
 # update on their own and must match the server — the headscale lesson: Tailscale 1.106 +
 # headscale < 0.29.8 = "connected" but no tunnel, and the VPN-only upgrade page out of reach.
-# Images that follow another one's version (authentik ldap) are upgraded together with it and
+# Images that follow another one's version (authentik ldap, proxy) are upgraded together with it and
 # not listed twice. Immich is left out on purpose: it releases almost weekly, a 7-day rule would
 # dictate a weekly upgrade; its mobile app tells the user when the server is too old.
 monitoring_alert_lag_days: 7

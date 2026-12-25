@@ -380,7 +380,7 @@
       - authentik
       - "--clientid={{ nextcloud_oidc_client_id }}"
       - "--clientsecret={{ nextcloud_oidc_client_secret }}"
-      - "--discoveryuri={{ authentik_oidc_issuer_base }}/nextcloud/.well-known/openid-configuration"
+      - "--discoveryuri={{ authentik_oidc_issuer_base }}/nextcloud{{ authentik_client_suffix }}/.well-known/openid-configuration"
       - "--scope=openid email profile"
       - "--unique-uid=0"
       # Readable NC user ids (= the Authentik username) instead of the default

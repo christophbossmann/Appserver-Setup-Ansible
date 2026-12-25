@@ -145,7 +145,7 @@ nextcloud_settings:
     - { key: default_phone_region, value: DE }
 
 nextcloud_oidc_enabled: true
-nextcloud_oidc_client_id: nextcloud
+nextcloud_oidc_client_id: "nextcloud{{ authentik_client_suffix }}"
 nextcloud_oidc_client_secret: "{{ vault_authentik_oauth_nextcloud_secret }}"
 
 # Authentik usernames (EXACT case!) that get a pre-provisioned Nextcloud account

@@ -118,7 +118,7 @@ immich_storage_template: !unsafe "{{y}}/{{MM}}/{{filename}}"
 # needed. NOTE: setting IMMICH_CONFIG_FILE makes ALL Immich settings file-managed
 # (read-only in the UI); anything not in the file uses Immich defaults.
 immich_oidc_enabled: true
-immich_oidc_client_id: "immich"
+immich_oidc_client_id: "immich{{ authentik_client_suffix }}"
 immich_oidc_client_secret: "{{ vault_authentik_oauth_immich_secret }}"
 immich_oidc_button_text: "Login with Authentik"
 immich_oidc_auto_register: true

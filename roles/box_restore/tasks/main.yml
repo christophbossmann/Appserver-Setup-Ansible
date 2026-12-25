@@ -12,7 +12,7 @@
     # {app: MODE} from "immich:RESTORE,nextcloud:FRESH"; "all:MODE" stands for every app this
     # host has (github_runner only with github_runners), an explicit app:MODE next to it wins
     _br_pairs: "{{ (restore_apps | string).replace(' ', '').split(',') | select | map('split', ':') | list }}"
-    _br_all_apps: "{{ ['immich', 'nextcloud', 'authentik', 'headscale', 'ssh_host_keys', 'tls'] + (['github_runner'] if (github_runners | default([]) | length > 0) else []) }}"
+    _br_all_apps: "{{ ['immich', 'nextcloud', 'headscale', 'ssh_host_keys', 'tls'] + (['authentik'] if (authentik_local | default(true) | bool) else []) + (['github_runner'] if (github_runners | default([]) | length > 0) else []) }}"
     _br_modes: >-
       {%- set ns = namespace(expanded=[], explicit=[]) -%}
       {%- for p in _br_pairs -%}

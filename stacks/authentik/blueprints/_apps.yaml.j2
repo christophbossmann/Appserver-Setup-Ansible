@@ -1,0 +1,214 @@
+{# Shared entry macros for the Authentik blueprints — ONE definition per kind of app.
+   Used by forward-auth.yaml.j2 and oauth-apps.yaml.j2 for the host's own apps (suffix '')
+   and by satellite.yaml.j2 for the apps of a host that uses THIS Authentik instead of its
+   own (roles/authentik_satellite): there every name, slug and client_id carries the
+   satellite's suffix (e.g. -dev), so a PROD app and its DEV twin coexist in one Authentik.
+   Groups, users and the embedded outpost are NOT in here — they belong to the instance. #}
+{#- ------------------------------------------------------------------------------------- -#}
+{#- Forward-auth app: Proxy Provider (forward_single / forward_domain) + Application +
+    access bindings. Binding the provider to an outpost is the caller's job (the outpost
+    entry lists ALL its providers at once). -#}
+{% macro forward_auth_app(app, suffix='') %}
+{% set n = app.name ~ suffix %}
+  - model: authentik_providers_proxy.proxyprovider
+    id: provider-{{ n }}
+    identifiers:
+      name: "{{ n }}"
+    attrs:
+{% if app.mode | default('forward_single') == 'forward_domain' %}
+      # Domain-level: ONE provider gates every host under cookie_domain (a wildcard site,
+      # e.g. the coder workspace apps). hostname = the host the outpost callback runs on.
+      mode: forward_domain
+{% else %}
+      mode: forward_single
+{% endif %}
+      external_host: "https://{{ app.hostname }}"
+{% if app.cookie_domain is defined %}
+      # Share the auth cookie across the whole domain so ONE login covers every
+      # subdomain that uses this domain (e.g. all pgN.<host>).
+      cookie_domain: "{{ app.cookie_domain }}"
+{% endif %}
+      authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+      invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+  - model: authentik_core.application
+    id: app-{{ n }}
+    identifiers:
+      slug: "{{ n }}"
+    attrs:
+      name: "{{ app.display_name | default(app.name) }}{{ ' (' ~ suffix[1:] ~ ')' if suffix else '' }}"
+      provider: !KeyOf provider-{{ n }}
+{% if app.admins_only | default(true) %}
+  # Restrict access to the built-in "authentik Admins" group (akadmin is in it).
+  # Set admins_only: false on the app to open it to all authenticated users.
+  - model: authentik_policies.policybinding
+    identifiers:
+      target: !KeyOf app-{{ n }}
+      group: !Find [authentik_core.group, [name, "authentik Admins"]]
+      order: 0
+    attrs:
+      enabled: true
+{% endif %}
+{% for grp in app.access_groups | default([]) %}
+  # Additional group granted access to THIS app (created via authentik_groups
+  # in the oauth-apps blueprint). Members are not admins.
+  - model: authentik_policies.policybinding
+    identifiers:
+      target: !KeyOf app-{{ n }}
+      group: !Find [authentik_core.group, [name, "{{ grp }}"]]
+      order: {{ loop.index }}
+    attrs:
+      enabled: true
+{% endfor %}
+{% endmacro %}
+{#- Forward-auth app gone: application + its proxy provider (blueprints don't prune). -#}
+{% macro forward_auth_app_absent(name, suffix='') %}
+  - model: authentik_core.application
+    state: absent
+    identifiers:
+      slug: "{{ name ~ suffix }}"
+  - model: authentik_providers_proxy.proxyprovider
+    state: absent
+    identifiers:
+      name: "{{ name ~ suffix }}"
+{% endmacro %}
+{#- ------------------------------------------------------------------------------------- -#}
+{#- Native OIDC app: optional per-app scope mappings (group_map / role_claim), the OAuth2
+    provider, the Application and its access bindings. scope-profile-extended (the shared
+    extended-profile mapping) is created by oauth-apps.yaml.j2 once per instance and found
+    here by name, so the macro works from any blueprint. -#}
+{% macro oauth_app(app, suffix='') %}
+{% set n = app.name ~ suffix %}
+{% if app.group_map is defined %}
+  # Per-app group claim: emit a `groups` claim that TRANSLATES the user's Authentik
+  # group memberships to what THIS app expects (e.g. nextcloud-admins -> admin, the
+  # literal Nextcloud admin group). Reuses scope_name "profile" so no extra scope
+  # must be requested. This only shapes the assertion — the app maps the claim to
+  # real permissions on its side (Nextcloud user_oidc: --mapping-groups=groups +
+  # group provisioning). group_map is {authentik_group: emitted_claim_value}.
+  - model: authentik_providers_oauth2.scopemapping
+    id: scope-groups-{{ n }}
+    identifiers:
+      name: "ansible-groups-{{ n }}"
+    attrs:
+      scope_name: profile
+      description: "Translated group memberships for {{ n }}"
+      expression: |
+        mapping = {{ app.group_map | tojson }}
+        user_groups = {g.name for g in user.ak_groups.all()}
+        out = []
+        for src, dst in mapping.items():
+            if src in user_groups and dst not in out:
+                out.append(dst)
+        return {"groups": out}
+{% endif %}
+{% if app.role_claim is defined %}
+  # Per-app ROLE claim: emit a single claim (scalar) = admin_value if the user is in
+  # the admin_group, else member_value. For apps that read a role claim to grant a
+  # role on login (Immich roleClaim: isAdmin = claim=="admin"; Headplane role_claim:
+  # maps the claim to a Headplane role, re-evaluated every login).
+  # role_claim: { claim, admin_group, admin_value=admin, member_value=user }.
+  - model: authentik_providers_oauth2.scopemapping
+    id: scope-role-{{ n }}
+    identifiers:
+      name: "ansible-role-{{ n }}"
+    attrs:
+      scope_name: profile
+      description: "Role claim ({{ app.role_claim.claim }}) for {{ n }}"
+      expression: |
+        groups = {g.name for g in user.ak_groups.all()}
+        return {"{{ app.role_claim.claim }}": ("{{ app.role_claim.admin_value | default('admin') }}" if "{{ app.role_claim.admin_group }}" in groups else "{{ app.role_claim.member_value | default('user') }}")}
+{% endif %}
+  - model: authentik_providers_oauth2.oauth2provider
+    id: oauthprov-{{ n }}
+    identifiers:
+      name: "{{ n }}"
+    attrs:
+      # public = no client secret, the app proves itself with PKCE (for clients whose code
+      # can't keep a secret, e.g. apps built in coder workspaces)
+      client_type: {{ app.client_type | default('confidential') }}
+      client_id: "{{ app.client_id ~ suffix }}"
+{% if app.client_secret is defined %}
+      client_secret: "{{ app.client_secret }}"
+{% endif %}
+      # Authentik 2026.x requires the allowed grant types explicitly; empty = all
+      # rejected ("Invalid grant_type"). Standard OIDC web app: code + refresh.
+      grant_types:
+        - authorization_code
+        - refresh_token
+      authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
+      invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
+      signing_key: !Find [authentik_crypto.certificatekeypair, [name, "authentik Self-signed Certificate"]]
+      redirect_uris:
+{% for uri in app.redirect_uris %}
+{% if uri is mapping %}
+        # {url, matching_mode: strict|regex} — regex for a whole family of hosts
+        - { matching_mode: {{ uri.matching_mode | default('strict') }}, url: '{{ uri.url }}' }
+{% else %}
+        - { matching_mode: strict, url: "{{ uri }}" }
+{% endif %}
+{% endfor %}
+      property_mappings:
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, "goauthentik.io/providers/oauth2/scope-openid"]]
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, "goauthentik.io/providers/oauth2/scope-email"]]
+        - !Find [authentik_providers_oauth2.scopemapping, [managed, "goauthentik.io/providers/oauth2/scope-profile"]]
+{% if app.profile_attributes | default(false) %}
+        - !Find [authentik_providers_oauth2.scopemapping, [name, "ansible-profile-extended"]]
+{% endif %}
+{% if app.group_map is defined %}
+        - !KeyOf scope-groups-{{ n }}
+{% endif %}
+{% if app.role_claim is defined %}
+        - !KeyOf scope-role-{{ n }}
+{% endif %}
+  - model: authentik_core.application
+    id: oauthapp-{{ n }}
+    identifiers:
+      slug: "{{ n }}"
+    attrs:
+      name: "{{ app.display_name | default(app.name) }}{{ ' (' ~ suffix[1:] ~ ')' if suffix else '' }}"
+      provider: !KeyOf oauthprov-{{ n }}
+{% if app.launch_url is defined %}
+      # Explicit portal tile / launch target. Needed when the app lives somewhere
+      # other than its first redirect URI's origin (e.g. Immich: the private app is
+      # the INTERNAL host, the public host only serves shares).
+      meta_launch_url: "{{ app.launch_url }}"
+{% endif %}
+{% if app.admins_only | default(true) %}
+  - model: authentik_policies.policybinding
+    identifiers:
+      target: !KeyOf oauthapp-{{ n }}
+      group: !Find [authentik_core.group, [name, "authentik Admins"]]
+      order: 0
+    attrs:
+      enabled: true
+{% endif %}
+{% for grp in app.access_groups | default([]) %}
+  # Additional group granted access to THIS app (members are not admins).
+  - model: authentik_policies.policybinding
+    identifiers:
+      target: !KeyOf oauthapp-{{ n }}
+      group: !Find [authentik_core.group, [name, "{{ grp }}"]]
+      order: {{ loop.index }}
+    attrs:
+      enabled: true
+{% endfor %}
+{% endmacro %}
+{#- OIDC app gone: application, provider and its per-app scope mappings. -#}
+{% macro oauth_app_absent(name, suffix='') %}
+  - model: authentik_core.application
+    state: absent
+    identifiers:
+      slug: "{{ name ~ suffix }}"
+  - model: authentik_providers_oauth2.oauth2provider
+    state: absent
+    identifiers:
+      name: "{{ name ~ suffix }}"
+  - model: authentik_providers_oauth2.scopemapping
+    state: absent
+    identifiers:
+      name: "ansible-groups-{{ name ~ suffix }}"
+  - model: authentik_providers_oauth2.scopemapping
+    state: absent
+    identifiers:
+      name: "ansible-role-{{ name ~ suffix }}"
+{% endmacro %}

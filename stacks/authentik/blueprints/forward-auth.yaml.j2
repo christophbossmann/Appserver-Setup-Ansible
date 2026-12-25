@@ -5,10 +5,12 @@
 # For each app: a Proxy Provider (forward_single) + an Application, then ALL
 # providers are bound to the embedded outpost in one entry (setting the outpost's
 # `providers` replaces the list, so they must all be listed together).
+# The per-app entries come from _apps.yaml.j2 (shared with the satellite blueprint).
 #
 # User/group access policies are intentionally NOT managed here — set those in
 # the Authentik UI. If an entry fails to apply, see Admin -> Blueprints (the
 # stack keeps running regardless).
+{% import '_apps.yaml.j2' as apps with context %}
 version: 1
 metadata:
   name: "ansible-forward-auth-apps"
@@ -76,66 +78,11 @@ entries:
       path: users
 {% endfor %}
 {% for app in authentik_forward_auth_apps if (app.hostname | default('') | length > 0) %}
-  - model: authentik_providers_proxy.proxyprovider
-    id: provider-{{ app.name }}
-    identifiers:
-      name: "{{ app.name }}"
-    attrs:
-{% if app.mode | default('forward_single') == 'forward_domain' %}
-      # Domain-level: ONE provider gates every host under cookie_domain (a wildcard site,
-      # e.g. the coder workspace apps). hostname = the host the outpost callback runs on.
-      mode: forward_domain
-{% else %}
-      mode: forward_single
-{% endif %}
-      external_host: "https://{{ app.hostname }}"
-{% if app.cookie_domain is defined %}
-      # Share the auth cookie across the whole domain so ONE login covers every
-      # subdomain that uses this domain (e.g. all pgN.<host>).
-      cookie_domain: "{{ app.cookie_domain }}"
-{% endif %}
-      authorization_flow: !Find [authentik_flows.flow, [slug, default-provider-authorization-implicit-consent]]
-      invalidation_flow: !Find [authentik_flows.flow, [slug, default-provider-invalidation-flow]]
-  - model: authentik_core.application
-    id: app-{{ app.name }}
-    identifiers:
-      slug: "{{ app.name }}"
-    attrs:
-      name: "{{ app.display_name | default(app.name) }}"
-      provider: !KeyOf provider-{{ app.name }}
-{% if app.admins_only | default(true) %}
-  # Restrict access to the built-in "authentik Admins" group (akadmin is in it).
-  # Set admins_only: false on the app to open it to all authenticated users.
-  - model: authentik_policies.policybinding
-    identifiers:
-      target: !KeyOf app-{{ app.name }}
-      group: !Find [authentik_core.group, [name, "authentik Admins"]]
-      order: 0
-    attrs:
-      enabled: true
-{% endif %}
-{% for grp in app.access_groups | default([]) %}
-  # Additional group granted access to THIS app (created via authentik_groups
-  # in the oauth-apps blueprint). Members are not admins.
-  - model: authentik_policies.policybinding
-    identifiers:
-      target: !KeyOf app-{{ app.name }}
-      group: !Find [authentik_core.group, [name, "{{ grp }}"]]
-      order: {{ loop.index }}
-    attrs:
-      enabled: true
-{% endfor %}
+{{ apps.forward_auth_app(app) -}}
 {% endfor %}
 {# Removed forward-auth apps: application + its proxy provider (blueprints don't prune). #}
 {% for name in authentik_forward_auth_apps_absent | default([]) %}
-  - model: authentik_core.application
-    state: absent
-    identifiers:
-      slug: "{{ name }}"
-  - model: authentik_providers_proxy.proxyprovider
-    state: absent
-    identifiers:
-      name: "{{ name }}"
+{{ apps.forward_auth_app_absent(name) -}}
 {% endfor %}
   - model: authentik_outposts.outpost
     identifiers:

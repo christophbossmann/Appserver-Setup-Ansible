@@ -38,8 +38,8 @@ headplane_headscale_public_url: "{{ headscale_server_url }}"
 # provider/app is created by the oauth-apps blueprint (authentik_oauth_apps:
 # headplane); issuer = the app's discovery URL (slug=headplane). client_secret is
 # shared with Authentik via the same vault value. Callback route = /oidc/callback.
-headplane_oidc_issuer: "https://{{ svc_edge_host['authentik'] }}/application/o/headplane/"
-headplane_oidc_client_id: "headplane"
+headplane_oidc_issuer: "{{ authentik_oidc_issuer_base }}/headplane{{ authentik_client_suffix }}/"
+headplane_oidc_client_id: "headplane{{ authentik_client_suffix }}"
 headplane_oidc_client_secret: "{{ vault_authentik_oauth_headplane_secret }}"
 # Role for NEW OIDC users (the first-ever user becomes owner automatically = Alice).
 # viewer = read-only + may generate ONLY their own pre-auth keys; cannot manage users,

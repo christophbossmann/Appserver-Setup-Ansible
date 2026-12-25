@@ -1,0 +1,79 @@
+# Managed by Ansible — the apps of ANOTHER host in this Authentik (roles/authentik_satellite).
+# Satellite: {{ sat_host }} ({{ hostvars[sat_host].global_host }}), state: {{ sat_state | default('present') }}
+#
+# Rendered from the satellite's OWN variables (hostvars: authentik_forward_auth_apps,
+# authentik_oauth_apps, caddy_services) — by the controller's run for every host that uses
+# this Authentik, and by the satellite's run (delegated here) so its app changes land at once.
+# Every name/slug/client_id carries the satellite's suffix (authentik_client_suffix), the
+# external hosts are the satellite's. Its forward-auth providers are bound to an outpost of
+# their own, run as a goauthentik/proxy container ON the satellite (stacks/authentik_outpost) —
+# the embedded outpost of this instance is not touched. Groups and users are this instance's.
+# state: absent = the satellite left (own Authentik again): the same objects are removed.
+{% import '_apps.yaml.j2' as apps with context %}
+{% set h = hostvars[sat_host] %}
+{% set suffix = h.authentik_client_suffix %}
+{% set absent = (sat_state | default('present')) == 'absent' %}
+{% set fa_apps = h.authentik_forward_auth_apps | default([]) | selectattr('hostname', 'defined') | selectattr('hostname', 'ne', '') | list %}
+{% set _extra = h.authentik_oauth_apps_extra | default([]) %}
+{% if _extra is string %}{% set _extra = (_extra | trim or '[]') | from_json %}{% endif %}
+{# like oauth-apps.yaml.j2: only apps of services the satellite plans (app.service, else its name) #}
+{% set ns = namespace(oa=[]) %}
+{% for app in (h.authentik_oauth_apps | default([])) + _extra if (app.service | default(app.name)) in (h.caddy_services | default({})) %}
+{% set ns.oa = ns.oa + [app] %}
+{% endfor %}
+{% set oa_apps = ns.oa %}
+version: 1
+metadata:
+  name: "ansible-satellite-{{ h.global_host }}"
+entries:
+{% if absent %}
+  - model: authentik_outposts.outpost
+    state: absent
+    identifiers:
+      name: "satellite-{{ h.global_host }}"
+{% for app in fa_apps %}
+{{ apps.forward_auth_app_absent(app.name, suffix) -}}
+{% endfor %}
+{% for app in oa_apps %}
+{{ apps.oauth_app_absent(app.name, suffix) -}}
+{% endfor %}
+{% else %}
+{% for app in fa_apps %}
+{{ apps.forward_auth_app(app, suffix) -}}
+{% endfor %}
+{% for app in oa_apps %}
+{{ apps.oauth_app(app, suffix) -}}
+{% endfor %}
+{# The satellite's own proxy outpost: ONLY its forward-auth providers are bound here. Its token
+   (created with the outpost) is read by roles/authentik_satellite over the API and handed to
+   the goauthentik/proxy container on the satellite; authentik_host is where that container
+   (and the browser) reach this instance = the RENDERING host's authentik_public_url (the
+   controller's own, or the satellite's view of it — the same URL). Not h.authentik_public_url:
+   a variable that itself uses hostvars cannot be resolved through hostvars[other]. #}
+  - model: authentik_outposts.outpost
+    id: outpost-satellite
+    identifiers:
+      name: "satellite-{{ h.global_host }}"
+    attrs:
+      type: proxy
+      config:
+        authentik_host: "{{ authentik_public_url }}"
+        authentik_host_insecure: false
+        authentik_host_browser: ""
+        log_level: info
+        object_naming_template: "ak-outpost-%(name)s"
+        docker_network: null
+        docker_map_ports: true
+        docker_labels: null
+        container_image: null
+        refresh_interval: "minutes=5"
+        kubernetes_replicas: 1
+        kubernetes_namespace: default
+        kubernetes_service_type: ClusterIP
+        kubernetes_disabled_components: []
+        kubernetes_image_pull_secrets: []
+      providers:
+{% for app in fa_apps %}
+        - !Find [authentik_providers_proxy.proxyprovider, [name, "{{ app.name ~ suffix }}"]]
+{% endfor %}
+{% endif %}

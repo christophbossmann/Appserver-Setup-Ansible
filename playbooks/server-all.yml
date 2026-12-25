@@ -108,9 +108,16 @@
     # auth foundation — every later service is immediately usable (OIDC/forward-
     # auth/LDAP logins) the moment it comes up, and anything with a deploy-time
     # dependency on authentik (networks, API) is ordered safely by construction.
-    - { role: compose_stack, vars: { stack: authentik }, tags: [platform, authentik] }
-    - { role: box_restore, vars: { box_restore_phase: authentik }, tags: [always], when: (restore_apps | default('') | string | length) > 0 }
-    - { role: authentik_bootstrap, tags: [platform, authentik] }          # post-blueprint API setup: passwords + LDAP outpost token + human profile sync (groups/attrs/avatar)
+    # Own Authentik only where authentik_local (authentik_controller = this host, setup profile).
+    # A host that uses ANOTHER host's Authentik retires its own (data stays) and registers its
+    # apps THERE: roles/authentik_satellite (blueprint on the controller + a proxy outpost here on
+    # the embedded outpost's loopback port, so Caddy's forward_auth target stays the same). On
+    # the controller the same role keeps the satellites' blueprints from their hostvars.
+    - { role: compose_stack, vars: { stack: authentik }, tags: [platform, authentik], when: "authentik_local | default(true) | bool" }
+    - { role: box_restore, vars: { box_restore_phase: authentik }, tags: [always], when: "(restore_apps | default('') | string | length) > 0 and (authentik_local | default(true) | bool)" }
+    - { role: authentik_bootstrap, tags: [platform, authentik], when: "authentik_local | default(true) | bool" }          # post-blueprint API setup: passwords + LDAP outpost token + human profile sync (groups/attrs/avatar)
+    - { role: compose_retire, vars: { stack: authentik }, tags: [platform, authentik], when: "not (authentik_local | default(true) | bool)" }   # BEFORE the outpost: it takes the embedded outpost's port
+    - { role: authentik_satellite, tags: [platform, authentik] }
     # Generic compose stacks (definitions in stacks/<name>/).
     # OPTIONAL apps run only where the host plans them: a key in its caddy_services
     # (host_vars) — so a full, untagged run installs exactly the host's set (also with --tags).

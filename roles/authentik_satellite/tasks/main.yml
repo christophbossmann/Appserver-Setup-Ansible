@@ -1,0 +1,9 @@
+---
+# See defaults/main.yml. Which side this host is on comes from authentik_local.
+- name: Satellite blueprints of the hosts that use this Authentik
+  ansible.builtin.include_tasks: controller.yml
+  when: authentik_local | default(true) | bool
+
+- name: This host's apps in the controller's Authentik + its proxy outpost
+  ansible.builtin.include_tasks: satellite.yml
+  when: not (authentik_local | default(true) | bool)

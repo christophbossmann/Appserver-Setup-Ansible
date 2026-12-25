@@ -55,7 +55,10 @@
         that:
           - upgrade_confirm | default('') == 'YES'
           - (authentik_upgrade_version | default('')) | length > 0
-        fail_msg: "Need -e authentik_upgrade_version=<tag> and -e upgrade_confirm=YES"
+          - authentik_local | default(true) | bool
+        fail_msg: >-
+          Need -e authentik_upgrade_version=<tag> and -e upgrade_confirm=YES — on a host that
+          runs its own Authentik (authentik_local; this one uses {{ authentik_controller | default('?') }}).
 
     - name: Reconcile versions with the host
       ansible.builtin.include_tasks: tasks/adopt_host_versions.yml

@@ -1,0 +1,19 @@
+---
+# compose_stack settings for the proxy outpost of a host that uses ANOTHER host's Authentik
+# (roles/authentik_satellite). Replaces the embedded outpost for Caddy's forward_auth on this
+# host: same loopback port (authentik_outpost_port), same paths (/outpost.goauthentik.io/…).
+# The token comes from roles/authentik_satellite (outpost.env, written after the stack is up);
+# until then the container waits on a missing env file — harmless.
+
+dir: "{{ authentik_outpost_dir | default('/opt/authentik-outpost') }}"
+
+# Ping answers 204 as soon as the outpost reached its Authentik with a valid token.
+health_url: "http://127.0.0.1:{{ authentik_outpost_port | default(9000) }}/outpost.goauthentik.io/ping"
+health_status: [204]
+health_retries: 6
+health_delay: 5
+
+status_msg: >-
+  Proxy outpost for {{ authentik_public_url }} on 127.0.0.1:{{ authentik_outpost_port | default(9000) }}
+  (Caddy forward_auth target on this host). Bound providers: this host's forward-auth apps
+  ({{ authentik_satellite_name }} in the controller's Authentik).
