@@ -27,6 +27,7 @@ machine. Most day-to-day work is `server-all.yml` with `--tags`.
 |---|---|
 | **`server-all.yml`** | The main site playbook — installs/converges **everything** (all `stacks/` + roles: postgres, postgres-business, authentik, immich, nextcloud, n8n, komodo, pgadmin, monitoring, caddy, PITR, backups, …). Idempotent; scope with `--tags`. |
 | **`server-base.yml`** | Base machine setup only: hardening, users, Docker, Tailscale. Run once per new host before `server-all.yml`. |
+| **`os-catchup.yml`** | Repair and update the OS of a server that comes from an older state (a snapshot rolled back, a fresh install from an old image) BEFORE the deploy: finish interrupted installs, remove packages stuck half-installed (never the running kernel), dist-upgrade, reboot if required. A no-op on a current server. `--limit <host> [-e catchup_reboot=false]` |
 | **`server-proxy.yml`** | Installs Caddy + the `cloudflared` package. Attaches a Cloudflare tunnel only with `-e cloudflared_service_install=true -e cloudflared_tunnel_connector_token=…`. |
 | **`server-immich.yml`** | Test/subset: postgres + immich + immich_uploader only. |
 | **`preload-images.yml`** | Pre-pulls the Docker images so a later `server-all.yml` starts containers in seconds instead of pulling. |

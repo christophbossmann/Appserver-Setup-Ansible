@@ -1,0 +1,164 @@
+---
+# Bring a server's operating system up to date BEFORE the deploy — for a server that comes
+# from an older state: a netcup snapshot rolled back (the TEST "blank" snapshot), a fresh
+# install from an image that is weeks old. On a current server every step is a no-op.
+#
+#   ansible-playbook playbooks/os-catchup.yml --limit <host> --ask-vault-pass
+#     [-e catchup_reboot=false]      # default true: reboot when the upgrade asks for one
+#
+# What it does, each step skipped when there is nothing to do:
+#   1. finish interrupted installs (dpkg --configure -a, apt-get -f install)
+#   2. remove packages stuck half-installed that apt cannot finish — the Dec 2026 TEST snapshot
+#      carried an old kernel image whose ZFS module build never completed, which blocked every
+#      apt action (server-all failed on its first package task). Never the running kernel.
+#   3. apt update + dist-upgrade of all configured sources, autoremove
+#   4. reboot if the upgrade asks for it (/var/run/reboot-required), wait for the host
+#   5. apt-get check must be clean at the end
+# Needs only the ansible user (ansible-bootstrap.sh) — no snapper, no Caddy, no Docker: it
+# runs on a bare server. host-upgrade.yml is the routine upgrade of a DEPLOYED server (with
+# snapshots and the Caddy build); this one is the repair before a deploy.
+# Controller preflight: fail fast if the SSH key needs a passphrase but isn't in an agent.
+- import_playbook: preflight-ssh-agent.yml
+
+- name: OS catch-up (repair apt, upgrade, reboot if required)
+  hosts: all
+  become: true
+  vars:
+    catchup_reboot: true
+    _apt_lock_wait: 900             # seconds to wait for apt/dpkg locks (unattended-upgrades after boot)
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+    NEEDRESTART_MODE: a             # restart services without asking
+  tasks:
+    - name: Safety guard
+      ansible.builtin.assert:
+        that: ansible_limit | default('') | length > 0
+        fail_msg: "Run with --limit <host> — this play upgrades and may reboot the host."
+
+    # ---- 0. quiet apt: the background timers must not grab the lock mid-play -------------
+    - name: Stop apt background timers for the duration of this play
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: stopped
+      loop: [apt-daily.timer, apt-daily-upgrade.timer]
+      failed_when: false
+
+    - name: Catch up
+      block:
+        - name: Wait for a running unattended-upgrades to finish
+          ansible.builtin.shell: |
+            for i in $(seq {{ _apt_lock_wait }}); do
+              fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock >/dev/null 2>&1 || exit 0
+              sleep 1
+            done
+            echo "apt/dpkg still locked after {{ _apt_lock_wait }}s" >&2; exit 1
+          changed_when: false
+          check_mode: false
+
+        # ---- 1. finish what an interrupted install left behind -------------------------------
+        - name: Finish interrupted package configuration (dpkg --configure -a)
+          ansible.builtin.command: dpkg --configure -a
+          register: _dpkg_cfg
+          changed_when: _dpkg_cfg.stdout | length > 0
+          failed_when: false
+
+        - name: Let apt resolve broken dependencies (apt-get -f install)
+          ansible.builtin.command: apt-get -y -f install
+          register: _apt_fix
+          changed_when: "'0 upgraded, 0 newly installed, 0 to remove' not in _apt_fix.stdout"
+          failed_when: false
+
+        # ---- 2. packages apt cannot finish: remove them (never the running kernel) ------------
+        - name: Packages that are not cleanly installed
+          ansible.builtin.shell: |
+            set -o pipefail
+            dpkg-query -W -f='${db:Status-Abbrev}|${Package}\n' \
+              | awk -F'|' '$1 !~ /^(ii|rc|un) *$/ { print $2 }' | grep -v -- "$(uname -r)" || true
+          args:
+            executable: /bin/bash
+          register: _stuck
+          changed_when: false
+          check_mode: false
+
+        - name: Remove the packages stuck half-installed
+          when: _stuck.stdout_lines | length > 0
+          block:
+            - name: Remove them (dpkg --remove, reinstall requirement overridden)
+              ansible.builtin.command:
+                argv: "{{ ['dpkg', '--remove', '--force-remove-reinstreq'] + _stuck.stdout_lines }}"
+              register: _stuck_rm
+              changed_when: true
+
+            - name: Let apt resolve what is left
+              ansible.builtin.command: apt-get -y -f install
+              register: _apt_fix2
+              changed_when: "'0 upgraded, 0 newly installed, 0 to remove' not in _apt_fix2.stdout"
+
+        - name: apt must be consistent before upgrading
+          ansible.builtin.command: apt-get check
+          changed_when: false
+          check_mode: false
+
+        # ---- 3. upgrade everything ---------------------------------------------------------------
+        - name: Refresh the package lists
+          ansible.builtin.apt:
+            update_cache: true
+            lock_timeout: "{{ _apt_lock_wait }}"
+
+        - name: What would be upgraded
+          ansible.builtin.shell: "apt-get -s dist-upgrade | awk '/^Inst / { print $2, $3, \"->\", $4 }' | tr -d '()[]'"
+          register: _pending
+          changed_when: false
+          check_mode: false
+
+        - name: Upgrade all packages (keeps changed config files)
+          ansible.builtin.apt:
+            upgrade: dist
+            dpkg_options: force-confdef,force-confold
+            lock_timeout: "{{ _apt_lock_wait }}"
+          when: _pending.stdout_lines | length > 0
+
+        - name: Remove packages nothing needs any more
+          ansible.builtin.apt:
+            autoremove: true
+            purge: true
+            lock_timeout: "{{ _apt_lock_wait }}"
+
+        # ---- 4. reboot if the upgrade asks for it ---------------------------------------------
+        - name: Is a reboot required?
+          ansible.builtin.stat:
+            path: /var/run/reboot-required
+          register: _rbreq
+
+        - name: Reboot (new kernel or libc) and wait for the host
+          ansible.builtin.reboot:
+            reboot_timeout: 600
+            msg: "os-catchup: rebooting into the upgraded system"
+          when: _rbreq.stat.exists and (catchup_reboot | bool)
+
+        - name: Kernel after the play
+          ansible.builtin.command: uname -r
+          register: _kernel
+          changed_when: false
+          check_mode: false
+
+        # ---- 5. result ----------------------------------------------------------------------------
+        - name: apt is consistent
+          ansible.builtin.command: apt-get check
+          changed_when: false
+          check_mode: false
+
+        - name: Summary
+          ansible.builtin.debug:
+            msg: >-
+              {{ inventory_hostname }}: {{ _pending.stdout_lines | length }} package(s) upgraded
+              {{- (', removed stuck: ' ~ (_stuck.stdout_lines | join(' '))) if _stuck.stdout_lines | length > 0 else '' }}
+              {{- (', rebooted') if (_rbreq.stat.exists and (catchup_reboot | bool)) else ((', REBOOT STILL REQUIRED (catchup_reboot=false)') if _rbreq.stat.exists else '') }}
+              — kernel {{ _kernel.stdout }}, apt consistent.
+      always:
+        - name: Start the apt background timers again
+          ansible.builtin.systemd:
+            name: "{{ item }}"
+            state: started
+          loop: [apt-daily.timer, apt-daily-upgrade.timer]
+          failed_when: false

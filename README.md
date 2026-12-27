@@ -367,11 +367,25 @@ ansible-playbook playbooks/server-all.yml --limit <host> \
   `nextcloud_storage_encrypted`). Each app is restored once per host
   (`/var/lib/box-restore/<app>.done`; again only with `-e restore_force=true`). Skipped in check
   mode. Without the switch, a rebuilt server stops before the Nextcloud install when the box
-  already holds Nextcloud data. Encoded videos are not on the box — immich rebuilds them
-  (Job Queues → Transcode Videos → Missing).
+  already holds Nextcloud data. `encoded-video/` is not on the box: it holds the motion-photo
+  clips (the video half of live photos, `…-MP.mp4`, stored by immich as originals) and the few
+  transcodes. Immich extracts the clips again from the still images (Job Queues → Extract
+  Metadata → Missing, or All when the count does not drop) and transcodes on demand (Transcode
+  Videos → Missing; with `acceptedVideoCodecs` covering the originals it finds the same videos
+  every time and produces nothing — that is final, not a loop to repeat).
+- **A run that breaks off** (lost SSH connection, a failed task): do not repeat it with the
+  restore switches — `box_restore` refuses a second restore of an app that has its marker. Run
+  `server-all.yml` again **without** `restore_apps`; every role is idempotent and the rest is
+  picked up. Only an app whose marker is missing gets the restore switches again
+  (`-e restore_apps=<those apps>:RESTORE -e restore_confirm=YES`).
 - Extra local block storage (`btrfs_extra_devices`, host_vars) joins the root btrfs. After a
   reinstall of the system disk it carries the rest of the OLD filesystem — recognised (its partner
   is missing) and wiped + added again automatically; anything else on it stops the run.
+  **Provider snapshots of a multi-device btrfs are taken and rolled back as a set of all its
+  disks** (server powered off): rolling back the system disk alone leaves the extra device with
+  the newer generation of the same filesystem UUID and the server stops in the initramfs
+  emergency shell (`sysroot.mount` fails). Way out there: `wipefs -a /dev/<extra>` and reboot;
+  the deploy adds the device again.
 - **Identity stays with its host:** `headscale`, `github_runner`, `ssh_host_keys` and `tls` are put
   back only from the host's own set (file `set-host` in every set). A host restoring another host's
   data gets the data, never its VPN node, runner, SSH identity or certificates — a replacement server with a

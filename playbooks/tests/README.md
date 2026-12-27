@@ -33,11 +33,19 @@ Run a test:
 ```bash
 # DR drill on a host (e.g. DEV in the prod_setup profile): plant, rebuild, check
 ansible-playbook playbooks/tests/dr-canary.yml --limit <host> -e canary=seed
-#   ... storagebox-backup set --force; reinstall the OS;
+#   ... storagebox-backup set --force && storagebox-backup thumbs; reinstall the OS — or roll
+#   the provider snapshots of a "blank" state back (bootstrapped, no deploy; with
+#   btrfs_extra_devices ALL disks of the filesystem as a set, server off: the system disk alone
+#   leaves the extra disk on the newer generation of the same UUID → initramfs emergency shell,
+#   wipefs -a the extra disk there and reboot);
 #   ssh-keygen -R <host/IP> (the fresh install has a new SSH host key; plain ssh and the
 #   bootstrap script honour known_hosts, ansible.cfg does not); ./ansible-bootstrap.sh;
-#   server-all.yml -e restore_apps=all:RESTORE -e restore_confirm=YES   (every app the host has)
+#   playbooks/os-catchup.yml --limit <host>   (an old image or snapshot: repair apt, update, reboot)
+#   server-all.yml -e restore_apps=all:RESTORE -e restore_confirm=YES   (every app the host has;
+#   breaks off? run server-all.yml again WITHOUT the restore switches — a second restore is refused)
 #   ssh-keygen -R <host/IP> again: the old host key is back, the next ssh shows the known fingerprint
+#   Immich afterwards: Job Queues → Extract Metadata → Missing/All (motion-photo clips live in
+#   encoded-video/, which is not on the box); do not run Generate Thumbnails → All (the mirror has them)
 ansible-playbook playbooks/tests/dr-canary.yml --limit <host> -e canary=verify
 ansible-playbook playbooks/tests/dr-canary.yml --limit <host> -e canary=cleanup   # afterwards
 ansible-playbook playbooks/tests/test-backup-restore.yml --limit <host>
