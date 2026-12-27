@@ -154,7 +154,7 @@
     - { role: nextcloud_bootstrap, tags: [business, nextcloud], when: "deploy_nextcloud | bool" }   # occ: wire user_oidc to Authentik
     - { role: github_runner, tags: [github_runner], when: "(github_runners | default([])) | length > 0" }   # deployments from GitHub (host_vars of the deploying host only; run hardening first)
     - { role: backup_restic, tags: [platform, backup] }            # nightly cloud backup (restic over rclone; gated by backup_cloud_enabled)
-    - { role: storagebox_backup, tags: [platform, backup, storagebox_backup] }   # immich thumbs + database dumps onto the Storage Box (gated by storagebox_backup_enabled, setup profile / host_vars)
+    - { role: storagebox_backup, tags: [platform, backup, storagebox_backup] }   # immich thumbs + restore sets onto the Storage Box (gated by storagebox_backup_enabled, setup profile / host_vars)
     - { role: postgres_pitr, tags: [platform, postgres_pitr, backup] }   # WAL archiving + base backups for PITR (gated by postgres_pitr_enabled, host_vars)
     # pgadmin is its OWN opt-in tag (NOT part of business) — deploy with `--tags pgadmin`.
     # Placed AFTER authentik: it joins other stacks' external networks (authentik_default, …

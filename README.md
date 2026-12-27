@@ -197,7 +197,7 @@ and to make selected services reachable **only** over the VPN.
   **Headplane**; `headscale_policy` in the repo is only the starting point (written when there is
   none yet) — `headscale_policy_enforce: true` writes the repo version on every run. The whole
   VPN state (headscale's database and noise key, this node's `tailscaled.state`) is saved with
-  every dump set on the Storage Box; `restore_apps=headscale:RESTORE` puts it back on a rebuild,
+  every restore set on the Storage Box; `restore_apps=headscale:RESTORE` puts it back on a rebuild,
   so no device has to log in again.
   IPv4 only (IPv6 forwarding stays off).
 - **Tailnet forward guard** (roles/hardening, always on): tailscaled's own `ts-forward` chain
@@ -344,12 +344,12 @@ ansible-playbook playbooks/server-all.yml --limit <host> \
 
 | App | `FRESH` | `RESTORE` |
 |---|---|---|
-| immich | old folder renamed aside, starts empty | originals used where they are; database + thumbnails from the dump set (thumbnails the mirror did not have yet are generated again by Immich, queued by the restore); photos newer than the dump imported again |
+| immich | old folder renamed aside, starts empty | originals used where they are; database + thumbnails from the restore set (thumbnails the mirror did not have yet are generated again by Immich, queued by the restore); photos newer than the dump imported again |
 | nextcloud | old data folder renamed aside, installs empty | database + data (set aside for the installer, which needs an empty folder, and put back), instanceid / secret / passwordsalt, file scan |
 | authentik | installs new (blueprints) | database; blueprints + `authentik_bootstrap` re-apply the host's URLs, providers, passwords |
 | headscale | empty tailnet, every device logs in again | the VPN state back before headscale and this node start: headscale's database + noise key (where this host is the `vpn_controller`) and this node's `tailscaled.state` — same control server, same node, nobody logs in again; an older set with only the policy: the policy alone |
-| ssh_host_keys | the fresh install's keys stay, every client accepts the new identity once | the server's SSH host keys from the dump set, sshd restarted — the same identity towards every client (a client that accepted the fresh key: `ssh-keygen -R <host>`) |
-| tls | Caddy issues new certificates (a CA with single-use EAB keys then needs a fresh key in the vault) | Caddy's TLS store from the dump set before Caddy starts: the ACME account always, the certificates while every one is still valid — nothing on the controller (its cert cache) is needed |
+| ssh_host_keys | the fresh install's keys stay, every client accepts the new identity once | the server's SSH host keys from the restore set, sshd restarted — the same identity towards every client (a client that accepted the fresh key: `ssh-keygen -R <host>`) |
+| tls | Caddy issues new certificates (a CA with single-use EAB keys then needs a fresh key in the vault) | Caddy's TLS store from the restore set before Caddy starts: the ACME account always, the certificates while every one is still valid — nothing on the controller (its cert cache) is needed |
 | github_runner | registers anew (`-e github_runner_token=…`) | the runner's registration files back before `roles/github_runner` runs — the same runner, no new token (unless GitHub removed it after 14 days offline); only on a host with `github_runners` |
 
 - An app not listed is left alone; write the list without spaces (`-e` splits on them).
@@ -362,7 +362,7 @@ ansible-playbook playbooks/server-all.yml --limit <host> \
   `immich:RESTORE` (it matches the restored database), else it goes aside as well. Remove the
   `*.before-*` folders by hand once everything checks out.
 - The dumps come from the newest set of `roles/storagebox_backup` (nightly; a fresh one:
-  `storagebox-backup dumps --force`), or `-e restore_dump_set=<YYYYmmdd-HHMMSS>`.
+  `storagebox-backup set --force`), or `-e restore_set=<YYYYmmdd-HHMMSS>`.
 - Needs the encrypted box layout (`immich_storage_encrypted`, `nextcloud_data_external` +
   `nextcloud_storage_encrypted`). Each app is restored once per host
   (`/var/lib/box-restore/<app>.done`; again only with `-e restore_force=true`). Skipped in check

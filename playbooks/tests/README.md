@@ -33,7 +33,7 @@ Run a test:
 ```bash
 # DR drill on a host (e.g. DEV in the prod_setup profile): plant, rebuild, check
 ansible-playbook playbooks/tests/dr-canary.yml --limit <host> -e canary=seed
-#   ... storagebox-backup dumps --force; reinstall the OS;
+#   ... storagebox-backup set --force; reinstall the OS;
 #   ssh-keygen -R <host/IP> (the fresh install has a new SSH host key; plain ssh and the
 #   bootstrap script honour known_hosts, ansible.cfg does not); ./ansible-bootstrap.sh;
 #   server-all.yml -e restore_apps=all:RESTORE -e restore_confirm=YES   (every app the host has)

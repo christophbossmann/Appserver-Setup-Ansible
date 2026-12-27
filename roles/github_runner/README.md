@@ -37,7 +37,7 @@ this hint. To register again: delete the runner in GitHub, remove the config fol
 with a new token. Organisation runners join the runner group `group` (default `Default`):
 limit it to the repositories that may deploy, "Allow public repositories" off.
 
-The config folder is saved with every dump set on the Storage Box (`roles/storagebox_backup`,
+The config folder is saved with every restore set on the Storage Box (`roles/storagebox_backup`,
 `github-runner.tar`, encrypted target only) and put back on a rebuild by
 `restore_apps=github_runner:RESTORE` (`roles/box_restore`): the rebuilt server is the same
 runner and needs no token. Exception: GitHub removes a runner that was offline for more than

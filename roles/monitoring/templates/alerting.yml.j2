@@ -49,9 +49,9 @@
   {'uid': 'pitr-base-old', 'group': 'slow', 'title': 'PITR: base backup too old', 'severity': 'warning', 'for': '10m',
    'expr': '(time() - pitr_base_newest_timestamp_seconds) / 3600 > ' ~ monitoring_alert_pitr_base_max_hours,
    'summary': '<< $labels.exported_instance >>: newest base backup is << printf "%.0f" $values.A.Value >> h old'},
-  {'uid': 'box-dumps-old', 'group': 'slow', 'title': 'Storage Box: database dumps too old', 'severity': 'critical', 'for': '10m',
-   'expr': '(time() - storagebox_backup_last_success_timestamp_seconds{exported_job="dumps"}) / 86400 > ' ~ monitoring_alert_box_dumps_max_days,
-   'summary': 'newest database dump on the Storage Box is << printf "%.1f" $values.A.Value >> days old'},
+  {'uid': 'box-set-old', 'group': 'slow', 'title': 'Storage Box: restore set too old', 'severity': 'critical', 'for': '10m',
+   'expr': '(time() - storagebox_backup_last_success_timestamp_seconds{exported_job="set"}) / 86400 > ' ~ monitoring_alert_box_set_max_days,
+   'summary': 'newest restore set on the Storage Box is << printf "%.1f" $values.A.Value >> days old'},
   {'uid': 'box-thumbs-old', 'group': 'slow', 'title': 'Storage Box: thumbnail mirror too old', 'severity': 'warning', 'for': '10m',
    'expr': '(time() - storagebox_backup_last_success_timestamp_seconds{exported_job="thumbs"}) / 3600 > ' ~ monitoring_alert_box_thumbs_max_hours,
    'summary': 'last thumbnail mirror to the Storage Box was << printf "%.0f" $values.A.Value >> h ago'},
@@ -244,3 +244,7 @@ groups:
 {% for r in hints %}
 {{ rule(r) }}
 {% endfor %}
+# rules whose uid changed: provisioning only adds and updates, the old uid has to be deleted
+deleteRules:
+  - orgId: 1
+    uid: box-dumps-old          # Dec 2026: the set job was called dumps

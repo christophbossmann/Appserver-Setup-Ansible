@@ -41,7 +41,7 @@ healthchecks_heartbeat_grace_minutes: 15
 # Grace = how long after the scheduled time a missing report becomes an alarm (a failing job
 # reports /fail at once). Sized from measured runs on PROD (Oct 2026) plus the timers' random
 # delay (storagebox: up to 10 min): pitr ~20 s, snapshot-metrics ~6 min, trivy ~3 min,
-# thumbs ~1-5 min (longer after big imports), dumps ~30 s per set.
+# thumbs ~1-5 min (longer after big imports), set ~30 s.
 healthchecks_jobs:
   - { slug: pitr-basebackup, unit: pg-pitr-backup, schedule: "{{ postgres_pitr_basebackup_oncalendar | default('daily') }}", grace: 30,
       desc: "PITR base backup + retention (pg-pitr-backup)" }
@@ -51,9 +51,9 @@ healthchecks_jobs:
       desc: "Nightly vulnerability scan of the running images" }
   - { slug: storagebox-thumbs, unit: storagebox-backup-thumbs, schedule: "{{ storagebox_backup_thumbs_oncalendar | default('daily') }}", grace: 90,
       desc: "Immich thumbnails mirrored to the Storage Box" }
-  # runs daily; the script itself dumps only every few days — the check says it ran without error
-  - { slug: storagebox-dumps, unit: storagebox-backup-dumps, schedule: "{{ storagebox_backup_dumps_oncalendar | default('daily') }}", grace: 60,
-      desc: "Database dumps to the Storage Box (daily run, dumps every few days)" }
+  # runs daily; the script itself writes a set only when the newest is old enough — the check says it ran without error
+  - { slug: storagebox-set, unit: storagebox-backup-set, schedule: "{{ storagebox_backup_set_oncalendar | default('daily') }}", grace: 60,
+      desc: "Restore set onto the Storage Box (daily run)" }
 
 # Further checks pinged by something other than a job unit (timeout/grace in minutes). With
 # Grafana alerting on (roles/monitoring), its always-firing Watchdog pings every 5 min while

@@ -238,7 +238,7 @@ def prechecks(svc, own_unit=None):
     if busy:
         raise Refused("another upgrade is running: " + ", ".join(busy))
     busy = (unit_active("pg-pitr-backup.service") + unit_active("backup-restic.service")
-            + unit_active("storagebox-backup-dumps.service"))
+            + unit_active("storagebox-backup-set.service"))
     if busy:
         raise Refused("a backup is running (%s) — try again when it finished" % ", ".join(busy))
     # images without a registry host come from Docker Hub, which rate-limits anonymous pulls

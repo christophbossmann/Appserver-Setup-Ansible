@@ -13,7 +13,7 @@
 #                       all:RESTORE,nextcloud:FRESH — the full disaster recovery is all:RESTORE
 #   immich:FRESH        the old folder on the box is renamed aside, immich starts empty
 #   immich:RESTORE      the originals are used where they are; database + thumbnails from the
-#                       dump set; photos newer than the dump are imported again
+#                       restore set; photos newer than the dump are imported again
 #   nextcloud:FRESH     the old data folder is renamed aside, nextcloud installs empty
 #   nextcloud:RESTORE   database + data (set aside for the installer, which needs an empty
 #                       folder, and put back), instanceid / secret / passwordsalt from the dump
@@ -22,7 +22,7 @@
 #   authentik:RESTORE   database (the blueprints + authentik_bootstrap then re-apply the
 #                       host's providers, URLs and passwords)
 #   headscale:FRESH     nothing to do — an empty tailnet, every device logs in again
-#   headscale:RESTORE   the VPN state from the dump set, put back BEFORE headscale and this
+#   headscale:RESTORE   the VPN state from the restore set, put back BEFORE headscale and this
 #                       node start: headscale's database (nodes, users, keys, policy) + noise
 #                       key where this host is the vpn_controller, and this node's own
 #                       tailscaled.state (also on a host that joined another tailnet) — the
@@ -31,23 +31,23 @@
 #                       headscale database only with -e restore_force=true. An older set that
 #                       has only headscale-policy.json: the policy alone.
 #   github_runner:FRESH   nothing to do — roles/github_runner registers anew (needs a token)
-#   github_runner:RESTORE the runner's registration files from the dump set (github-runner.tar),
+#   github_runner:RESTORE the runner's registration files from the restore set (github-runner.tar),
 #                       put back before roles/github_runner runs: the same runner, no new token
 #                       (unless GitHub removed it — offline for more than 14 days). Only on a host
 #                       with github_runners; an existing registration only with restore_force.
 #   ssh_host_keys:FRESH   nothing to do — the keys of the fresh install stay, every client accepts
 #                       the new identity once
-#   ssh_host_keys:RESTORE the server's SSH host keys from the dump set (ssh-host-keys.tar) over
+#   ssh_host_keys:RESTORE the server's SSH host keys from the restore set (ssh-host-keys.tar) over
 #                       the fresh install's, sshd restarted — the SAME identity towards every
 #                       client; a client that accepted the fresh key: ssh-keygen -R <host>
 #   tls:FRESH           nothing to do — Caddy issues new certificates (a CA with single-use EAB
 #                       keys — Google Trust Services — then needs a fresh EAB key in the vault)
-#   tls:RESTORE         Caddy's TLS store from the dump set (tls-store.tar), put back before
+#   tls:RESTORE         Caddy's TLS store from the restore set (tls-store.tar), put back before
 #                       Caddy starts: the ACME account always, the certificates only while every
 #                       one of them is still valid (else Caddy re-issues with the restored
 #                       account) — nothing on the controller (its cert cache) is needed. A store
 #                       that already holds certificates only with restore_force.
-# restore_dump_set  YYYYmmdd-HHMMSS of a dump set on the box; empty = the newest
+# restore_set  YYYYmmdd-HHMMSS of a restore set on the box; empty = the newest
 # restore_identity_from  the identity apps (headscale, github_runner, ssh_host_keys) are put back
 #                   only from this host's own set (file set-host in the set): another host with
 #                   this host's data would otherwise act in its name (its VPN node, its runner, its
@@ -72,7 +72,7 @@
 restore_apps: ""
 restore_confirm: ""
 restore_force: false
-restore_dump_set: ""
+restore_set: ""
 restore_identity_from: ""
 restore_immich_reimport_orphans: true
 

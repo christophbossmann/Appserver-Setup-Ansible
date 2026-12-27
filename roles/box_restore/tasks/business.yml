@@ -62,7 +62,7 @@
       retries: 60
       delay: 5
 
-    # the thumbnail mirror may be older than the dump set — let Immich fill the gaps
+    # the thumbnail mirror may be older than the restore set — let Immich fill the gaps
     - name: Immich — generate the thumbnails the mirror did not have
       when: "'immich' in _br_restore"
       ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/immich_queue_missing_thumbs.yml"
@@ -158,7 +158,7 @@
 
         # instanceid names the appdata folder (previews, theming) in the restored data,
         # secret encrypts stored credentials, passwordsalt the old-style local passwords.
-        - name: Nextcloud — the source's config values (dump set)
+        - name: Nextcloud — the source's config values (restore set)
           ansible.builtin.slurp:
             src: "{{ _nc_cfg_file }}"
           register: _br_nc_cfg_json
@@ -174,10 +174,10 @@
           no_log: true
           when: _br_nc_cfg_json.content is defined
 
-        - name: Nextcloud — no config values in this dump set (older backup)
+        - name: Nextcloud — no config values in this restore set (older backup)
           ansible.builtin.debug:
             msg: >-
-              The dump set has no nextcloud-config.json — the instanceid of this install stays,
+              The restore set has no nextcloud-config.json — the instanceid of this install stays,
               previews get regenerated; credentials stored encrypted (e.g. external storages)
               have to be entered again.
           when: _br_nc_cfg_json.content is not defined
@@ -227,7 +227,7 @@
     # ---- headscale: the whole state went back in the prepare phase (before the stack started;
     # the policy is inside the database). An older set without it: the policy alone — users are
     # declarative, devices log in again.
-    - name: Headscale — the policy from the dump set (older set without the sqlite state)
+    - name: Headscale — the policy from the restore set (older set without the sqlite state)
       ansible.builtin.shell: >-
         docker exec -i headscale headscale policy set -f /dev/stdin
         < {{ box_restore_work_dir }}/{{ _br_set }}/headscale-policy.json
@@ -242,7 +242,7 @@
     # the role then finds .runner and registers nothing; the rebuilt server is the same runner.
     # If GitHub removed the runner meanwhile (offline > 14 days), the container logs the refusal:
     # delete the config folder and run with a new token (roles/github_runner/README.md).
-    - name: GitHub runner — registration from the dump set
+    - name: GitHub runner — registration from the restore set
       when: "'github_runner' in _br_restore"
       vars:
         _br_gr_dir: "{{ github_runner_dir | default('/opt/github-runner') }}"
@@ -339,7 +339,7 @@
 - name: Rebuild from the box — done
   ansible.builtin.debug:
     msg: >-
-      {{ _br_modes.items() | map('join', ':') | join(', ') }}{{ (' — dump set ' ~ _br_set) if (_br_restore | length > 0) else '' }}.
+      {{ _br_modes.items() | map('join', ':') | join(', ') }}{{ (' — restore set ' ~ _br_set) if (_br_restore | length > 0) else '' }}.
       Backups: {{ _br_bk.stdout_lines | default([]) | join('; ') }}.
       {% if 'immich' in _br_restore %}Immich: encoded videos are not on the box — Administration ->
       Job Queues -> Transcode Videos -> "Missing" rebuilds them. {% endif %}

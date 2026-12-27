@@ -13,7 +13,7 @@
 #                                           adjust the node).
 #
 # NOTE: this role does NOT back up / restore the node's tailscaled.state identity.
-# That is done with the Storage Box dump sets: roles/storagebox_backup saves it (with
+# That is done with the Storage Box restore sets: roles/storagebox_backup saves it (with
 # headscale's own state), roles/box_restore (restore_apps=headscale:RESTORE) puts it
 # back on a rebuild before tailscale_enrol runs — same node, same tailnet address.
 # Without a restore the node re-enrols via an auth key (for a self-hosted Headscale: a

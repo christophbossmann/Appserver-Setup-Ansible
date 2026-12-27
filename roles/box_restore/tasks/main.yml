@@ -2,7 +2,7 @@
 # Called three times from server-all.yml (box_restore_phase), each at the point where that
 # step fits into a fresh install:
 #   prepare    after the storagebox role: checks; FRESH apps' old folders aside; for RESTORE
-#              the dump set, Nextcloud's data aside for its installer
+#              the restore set, Nextcloud's data aside for its installer
 #   authentik  after the authentik stack, before authentik_bootstrap: the database
 #   business   after the nextcloud stack, before nextcloud_bootstrap: immich + nextcloud,
 #              then the old backup state aside

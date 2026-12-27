@@ -52,9 +52,10 @@ the job list (what gets dumped + which paths) is `group_vars/all/backup.yml`.
 
 Hosts with a Storage Box can additionally keep copies **on the box** without the controller
 (`roles/storagebox_backup`, gated by `storagebox_backup_enabled`, set by the setup profile or host_vars): the immich
-thumbnails are mirrored nightly and a `pg_dump` of each listed database is written every
-4 days (last 4 sets kept). Operate it on the host with `storagebox-backup list |
-restore-thumbs | fetch-dumps | dumps --force`.
+thumbnails are mirrored nightly and a restore set (a `pg_dump` of each listed database plus the
+state files a rebuild needs) is written nightly; kept are the newest set and the first set of
+every 4-day window back to ~17 days. Operate it on the host with `storagebox-backup list |
+restore-thumbs | fetch-set | set --force`.
 
 ## Restore
 

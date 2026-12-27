@@ -11,7 +11,7 @@
 # value, through the apps' own APIs (what a user would see).
 #
 #   ansible-playbook playbooks/tests/dr-canary.yml --limit <host> -e canary=seed
-#   ... storagebox-backup dumps --force, reinstall, bootstrap, server-all.yml with restore_apps ...
+#   ... storagebox-backup set --force, reinstall, bootstrap, server-all.yml with restore_apps ...
 #   ansible-playbook playbooks/tests/dr-canary.yml --limit <host> -e canary=verify
 #
 # seed plants (only in the apps the host runs — caddy_services):

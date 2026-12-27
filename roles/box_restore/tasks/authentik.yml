@@ -1,5 +1,5 @@
 ---
-# The authentik database from the dump set. Runs right after the authentik stack and BEFORE
+# The authentik database from the restore set. Runs right after the authentik stack and BEFORE
 # authentik_bootstrap: the worker re-applies this host's blueprints on start (providers,
 # redirect URIs, brand) and authentik_bootstrap its passwords + outpost token — also a copy of
 # another host's database ends up with this host's URLs. Users, groups, MFA devices and the

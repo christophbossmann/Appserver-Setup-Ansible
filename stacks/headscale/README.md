@@ -3,7 +3,7 @@
 `compose_stack` with one container. TLS is terminated by the host Caddy (`headscale.<host>`),
 headscale itself listens on the loopback port `headscale_port`. State: `/opt/headscale/data`
 (sqlite: nodes, users, keys, policy; `noise_private.key`: the server's identity towards the
-clients) — saved with every dump set on the Storage Box together with this node's
+clients) — saved with every restore set on the Storage Box together with this node's
 `tailscaled.state` (`roles/storagebox_backup`), put back on a rebuild by
 `restore_apps=headscale:RESTORE` (`roles/box_restore`) so that no device has to log in again.
 The `.int` names of the tailnet come from a records FILE

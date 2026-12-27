@@ -1,6 +1,6 @@
 ---
 # Regenerate the Immich thumbnails that the database knows but that are NOT on disk.
-# After a restore from the box the thumbnail mirror can be OLDER than the dump set — assets
+# After a restore from the box the thumbnail mirror can be OLDER than the restore set — assets
 # uploaded in between have rows for their thumbnails but no files, and the UI shows a broken
 # image for them (seen on TEST 25.12.2026, canary assets). Immich's own job "generate
 # thumbnails — missing" does NOT help there: it goes by the rows, not by the files. So the

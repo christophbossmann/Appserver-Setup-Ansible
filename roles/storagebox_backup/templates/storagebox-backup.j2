@@ -2,23 +2,23 @@
 # Managed by Ansible (roles/storagebox_backup). Backups onto the Storage Box.
 #
 #   storagebox-backup thumbs            mirror the immich thumbnails to the box
-#   storagebox-backup dumps [--force]   dump the databases if the newest set is at least
-#                                       {{ storagebox_backup_dump_interval_days }} day(s) old (--force: now); keep the newest set and
-#                                       the first set of the current and the last {{ storagebox_backup_dump_windows }} {{ storagebox_backup_dump_window_days }}-day windows
+#   storagebox-backup set [--force]     write a restore set (database dumps + the state files a
+#                                       rebuild needs) if the newest one is at least {{ storagebox_backup_set_interval_days }} day(s) old
+#                                       (--force: now); keep the newest set and the first set of the current and the last {{ storagebox_backup_set_windows }} {{ storagebox_backup_set_window_days }}-day windows
 #   storagebox-backup list              what is on the box
 #   storagebox-backup restore-thumbs    copy the thumbnails back (adds/overwrites, deletes nothing)
-#   storagebox-backup fetch-dumps [<set>]   download a dump set (default: newest) to
-#                                       {{ storagebox_backup_dump_workdir }}/<set>/ — restore with pg_restore
+#   storagebox-backup fetch-set [<set>]   download a restore set (default: newest) to
+#                                       {{ storagebox_backup_set_workdir }}/<set>/ — restore with pg_restore
 set -euo pipefail
 
 RCLONE=(rclone --config {{ storagebox_config_file }})
 # storagebox_backup_remote: an encrypted target (rclone crypt, e.g. box-crypt:backup) — else plain
 REMOTE="{{ storagebox_backup_remote if (storagebox_backup_remote | default('') | length > 0) else (storagebox_remote_name ~ ':' ~ ([storagebox_remote_subdir, storagebox_root_path, storagebox_backup_dir] | select | join('/'))) }}"
 THUMBS_SRC="{{ storagebox_backup_thumbs_src }}"
-WORK="{{ storagebox_backup_dump_workdir }}"
-INTERVAL_DAYS={{ storagebox_backup_dump_interval_days }}
-WINDOW_DAYS={{ storagebox_backup_dump_window_days }}
-WINDOWS={{ storagebox_backup_dump_windows }}
+WORK="{{ storagebox_backup_set_workdir }}"
+INTERVAL_DAYS={{ storagebox_backup_set_interval_days }}
+WINDOW_DAYS={{ storagebox_backup_set_window_days }}
+WINDOWS={{ storagebox_backup_set_windows }}
 TEXTFILE=/var/lib/node_exporter/textfile
 # name|container|user|database
 DATABASES=(
@@ -44,7 +44,7 @@ migrate_sets() {
 sets() { migrate_sets >&2; "${RCLONE[@]}" lsf --dirs-only "$SETS" 2>/dev/null | tr -d '/' | grep -E '^[0-9]{8}-[0-9]{6}$' | sort || true; }
 # Sets to keep: the newest one, plus the FIRST set of each WINDOW_DAYS-day window — the current
 # window and the WINDOWS before it. Windows are fixed on the calendar (days since 1970 / WINDOW_DAYS),
-# so a set kept once stays until its window is out of range. Daily dumps, 4 x 4 days: ages
+# so a set kept once stays until its window is out of range. Daily sets, 4 x 4 days: ages
 # 0, 1, 5, 9, 13, 17 days (shifting by up to 3 days through the window) — 5 or 6 sets.
 keep_sets() {
   local s w newest now_w seen=" "
@@ -69,14 +69,14 @@ thumbs() {
   echo "thumbs mirrored to $REMOTE/immich-thumbs"
 }
 
-dumps() {
+restore_set() {
   local force="${1:-}" newest age stamp dir entry name ctr user db
   newest=$(sets | tail -1)
   if [ -n "$newest" ] && [ "$force" != --force ]; then
     age=$(( $(date +%s) - $(date -d "${newest:0:8} ${newest:9:2}:${newest:11:2}:${newest:13:2}" +%s) ))
     # 2h tolerance: the timer fires at the same time of day, the previous set finished a bit later
     if [ "$age" -lt $(( INTERVAL_DAYS * 86400 - 7200 )) ]; then
-      echo "newest dump set $newest is $(( age / 3600 ))h old — next one after ${INTERVAL_DAYS} day(s)"; return 0
+      echo "newest restore set $newest is $(( age / 3600 ))h old — next one after ${INTERVAL_DAYS} day(s)"; return 0
     fi
   fi
   stamp=$(date +%Y%m%d-%H%M%S); dir="$WORK/$stamp"
@@ -180,13 +180,13 @@ PY
     [[ "$keep" == *" $old "* ]] && continue
     "${RCLONE[@]}" purge "$SETS/$old"; echo "removed old set $old"
   done
-  metric dumps "$(remote_size "$SETS")"
+  metric set "$(remote_size "$SETS")"
   echo "restore set $stamp on the box; sets kept: $(sets | tr '\n' ' ')"
 }
 
 case "${1:-}" in
   thumbs) thumbs ;;
-  dumps)  dumps "${2:-}" ;;
+  set)    restore_set "${2:-}" ;;
   list)
     echo "thumbs:  $("${RCLONE[@]}" size "$REMOTE/immich-thumbs" 2>/dev/null | tr '\n' ' ')"
     echo "restore sets (${SETS##*/}):"; for s in $(sets); do echo "  $s  $("${RCLONE[@]}" lsf --format sp "$SETS/$s" | tr '\n' ' ')"; done ;;
@@ -194,7 +194,7 @@ case "${1:-}" in
     mkdir -p "$THUMBS_SRC"
     "${RCLONE[@]}" copy "$REMOTE/immich-thumbs" "$THUMBS_SRC" --transfers 8 --checkers 16 --stats-one-line -v 2>&1 | tail -3
     echo "thumbs copied back to $THUMBS_SRC — check ownership matches the rest of the immich data dir" ;;
-  fetch-dumps)
+  fetch-set)
     s="${2:-$(sets | tail -1)}"; [ -n "$s" ] || { echo "no restore set on the box" >&2; exit 1; }
     mkdir -p "$WORK/$s"; chmod 700 "$WORK" "$WORK/$s"
     "${RCLONE[@]}" copy "$SETS/$s" "$WORK/$s"

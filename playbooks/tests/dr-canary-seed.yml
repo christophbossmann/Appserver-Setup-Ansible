@@ -459,4 +459,4 @@
       ('nextcloud user ' ~ canary_user ~ ' with ' ~ (_cs.nextcloud.files | length) ~ ' files, share, event, contact; ') if 'nextcloud' in _cs else '' }}{{
       ('authentik user ' ~ canary_user ~ ' in group ' ~ _cs.authentik.group ~ '; ') if 'authentik' in _cs else '' }}{{
       ('headscale user ' ~ _cs.headscale.user ~ ' + pre-auth key; ') if 'headscale' in _cs else '' }}{{ _cs_ssh.stdout_lines | length }} SSH host keys.
-      Record: {{ canary_file }}. Next: storagebox-backup dumps --force, then the rebuild, then -e canary=verify.
+      Record: {{ canary_file }}. Next: storagebox-backup set --force, then the rebuild, then -e canary=verify.

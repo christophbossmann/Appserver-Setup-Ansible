@@ -914,7 +914,7 @@
             [Service]
             Type=oneshot
             # exit 1 = condition not met: the unit is skipped, not failed
-            ExecCondition=/bin/sh -c "if systemctl list-units --plain --no-legend --state=active,activating 'app-upgrade@*.service' pg-pitr-backup.service backup-restic.service storagebox-backup-thumbs.service storagebox-backup-dumps.service | grep -q .; then echo 'an upgrade or a backup job is running - reboot skipped'; exit 1; fi"
+            ExecCondition=/bin/sh -c "if systemctl list-units --plain --no-legend --state=active,activating 'app-upgrade@*.service' pg-pitr-backup.service backup-restic.service storagebox-backup-thumbs.service storagebox-backup-set.service | grep -q .; then echo 'an upgrade or a backup job is running - reboot skipped'; exit 1; fi"
             ExecStart=/usr/bin/systemctl reboot
         - ext: timer
           content: |

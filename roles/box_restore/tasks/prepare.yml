@@ -59,8 +59,8 @@
   ansible.builtin.include_tasks: fresh.yml
   when: _br_fresh | length > 0
 
-# ---- RESTORE: the dump set -----------------------------------------------------------------
-- name: Restore — the dump set
+# ---- RESTORE: the restore set -----------------------------------------------------------------
+- name: Restore — the restore set
   when: _br_restore | length > 0
   block:
     # the sets folder: restore-sets (storagebox_backup_sets_dir), or db-dumps on a box the
@@ -85,13 +85,13 @@
       register: _br_sets
       changed_when: false
 
-    - name: Pick the dump set
+    - name: Pick the restore set
       ansible.builtin.set_fact:
         _br_set: >-
-          {{ restore_dump_set if (restore_dump_set | length > 0)
+          {{ restore_set if (restore_set | length > 0)
              else (_br_sets.stdout_lines | map('regex_replace', '/$', '') | select('match', '^[0-9]{8}-[0-9]{6}$') | sort | last | default('')) }}
 
-    - name: Files in the dump set
+    - name: Files in the restore set
       ansible.builtin.command:
         argv: "{{ _br_rclone + ['lsf', _br_backup ~ '/' ~ _br_sets_dir ~ '/' ~ _br_set] }}"
       register: _br_files
@@ -123,8 +123,8 @@
           '{{ _br_set_host if _br_set_host | length > 0 else 'an unknown host — the set predates the host marker' }}'
           (set {{ _br_set }}). Restore its data without its identity (leave these apps out), or,
           for a replacement server of that host: -e restore_identity_from={{ _br_set_host if _br_set_host | length > 0 else '<host>' }}.
-          A set without marker: pick a newer one (restore_dump_set) or make one
-          (storagebox-backup dumps --force on the old host).
+          A set without marker: pick a newer one (restore_set) or make one
+          (storagebox-backup set --force on the old host).
       vars:
         _br_identity: "{{ _br_restore | select('in', ['headscale', 'github_runner', 'ssh_host_keys', 'tls']) | list }}"
         _br_set_host: "{{ (_br_set_host_raw.stdout | default('')) | trim }}"
@@ -152,7 +152,7 @@
       ansible.builtin.debug:
         msg: >-
           {{ _br_modes.items() | map('join', ':') | join(', ') }} — box folder
-          '{{ storagebox_root_path }}', dump set {{ _br_set }}{{ (' written by ' ~ (_br_set_host_raw.stdout | trim)) if (_br_set_host_raw.stdout is defined) else '' }}{{ ' (+ Nextcloud config values)' if 'nextcloud-config.json' in _br_files.stdout_lines else '' }}{{
+          '{{ storagebox_root_path }}', restore set {{ _br_set }}{{ (' written by ' ~ (_br_set_host_raw.stdout | trim)) if (_br_set_host_raw.stdout is defined) else '' }}{{ ' (+ Nextcloud config values)' if 'nextcloud-config.json' in _br_files.stdout_lines else '' }}{{
           ' (+ headscale state: control server + node identity)' if (_br_hs_state | bool) else (' (+ headscale policy only — older set)' if 'headscale' in _br_restore else '') }}{{
           ' (+ GitHub runner registration)' if 'github_runner' in _br_restore else '' }}{{
           ' (+ SSH host keys)' if 'ssh_host_keys' in _br_restore else '' }}{{
@@ -186,7 +186,7 @@
 # again only with -e restore_force=true. ansible.cfg has host_key_checking = false, so the run
 # itself is not bothered by the change; clients that accepted the fresh install's key remove that
 # entry (ssh-keygen -R <host>) and are back to the known identity.
-- name: SSH host keys — the server's identity from the dump set
+- name: SSH host keys — the server's identity from the restore set
   when: "'ssh_host_keys' in _br_restore"
   vars:
     _br_sk_tar: "{{ box_restore_work_dir }}/{{ _br_set }}/ssh-host-keys.tar"
@@ -261,7 +261,7 @@
 # cache is then not consulted. The account always; the certificates only if every one of them is
 # still valid (else Caddy re-issues them with the restored account). A store that already holds
 # certificates is left alone (restore_force overrides).
-- name: TLS — Caddy's store from the dump set
+- name: TLS — Caddy's store from the restore set
   when: "'tls' in _br_restore"
   vars:
     _br_tls_tar: "{{ box_restore_work_dir }}/{{ _br_set }}/tls-store.tar"
@@ -320,7 +320,7 @@
 # this phase runs before the headscale stack and tailscale_enrol), so the rebuilt server comes up
 # as the SAME control server — nodes, users, pre-auth keys (the controller's cached ones match
 # again), the headplane API key, the policy. A running control server is never overwritten.
-- name: Headscale — the control server's state from the dump set
+- name: Headscale — the control server's state from the restore set
   when:
     - _br_hs_state | default(false) | bool
     - vpn_is_controller | default(true) | bool
@@ -337,7 +337,7 @@
         that: (not _br_hs_db.stat.exists) or (restore_force | bool)
         fail_msg: >-
           {{ _br_hs_dir }}/db.sqlite exists — headscale runs here already. Replacing its state
-          on purpose: -e restore_force=true (stops headscale; everything since the dump set is gone).
+          on purpose: -e restore_force=true (stops headscale; everything since the restore set is gone).
 
     - name: Headscale — stop it before its database is replaced (restore_force)
       ansible.builtin.shell: "docker stop headscale headplane 2>/dev/null || true"
@@ -376,7 +376,7 @@
 # restored headscale here, or the tailnet of another host this one joined (dev_setup). Then
 # tailscale_enrol finds the node logged in to the right control server and leaves it alone:
 # no new node, no stale "<host>-1" entry, the .int records keep their addresses.
-- name: Tailscale — this node's identity from the dump set
+- name: Tailscale — this node's identity from the restore set
   when:
     - "'headscale' in _br_restore"
     - "'tailscaled.state' in _br_files.stdout_lines"

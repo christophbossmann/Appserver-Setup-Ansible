@@ -162,13 +162,13 @@ ansible-playbook playbooks/backup-pull.yml --limit <host> \
   -e backup_only=immich,nextcloud -e backup_pull_originals=false
 
 # BACKUPS ON THE STORAGE BOX (hosts with storagebox_backup_enabled; run ON the host as root):
-#   immich thumbnails mirrored nightly; database dump sets nightly (newest + the first of every
+#   immich thumbnails mirrored nightly; database restore sets nightly (newest + the first of every
 #   4-day window back to ~17 days), each with the Nextcloud config values, the VPN state and the
 #   GitHub runner registration.
 #   storagebox-backup list              # what is there
 #   storagebox-backup restore-thumbs    # copy the thumbnails back
-#   storagebox-backup fetch-dumps       # download the newest dump set, then pg_restore
-#   storagebox-backup dumps --force     # an extra dump set right now
+#   storagebox-backup fetch-set         # download the newest restore set, then pg_restore
+#   storagebox-backup set --force       # an extra restore set right now
 
 # RESTORE from that local backup (DESTRUCTIVE — overwrites live data + DB):
 ansible-playbook playbooks/immich-restore-local.yml    --limit <host> -e immich_restore_confirm=YES
@@ -235,7 +235,7 @@ pair it with a Storage Box snapshot from about the same time.
 | Service data | `/opt/<service>/` on the host |
 | Rendered Caddyfile | `/etc/caddy/Caddyfile` |
 | acme-dns registration backup | `~/.ansible/acmedns/<host>.json` (controller) |
-| VPN state + GitHub runner registration + SSH host keys (headscale db + noise key, `tailscaled.state`, `github-runner.tar`, `ssh-host-keys.tar`) | every Storage Box dump set (`restore_apps=headscale:RESTORE,github_runner:RESTORE,ssh_host_keys:RESTORE` puts them back) and the local pull (`<host>/infra/infra-state/`) |
+| VPN state + GitHub runner registration + SSH host keys (headscale db + noise key, `tailscaled.state`, `github-runner.tar`, `ssh-host-keys.tar`) | every Storage Box restore set (`restore_apps=headscale:RESTORE,github_runner:RESTORE,ssh_host_keys:RESTORE` puts them back) and the local pull (`<host>/infra/infra-state/`) |
 | Internal UIs | `https://<service>.int.<domain>` (via Tailscale) |
 | Upgrade page (if enabled) | `https://upgrade.int.<domain>/` — log of a run: the "log" link there, or `journalctl -t app-upgrade` on the host |
 | Snapshots (if enabled) | `https://upgrade.int.<domain>/hooks/snapshots` — list, space freed per snapshot, delete / keep / roll back; Grafana: "Snapshots" |

@@ -6,8 +6,8 @@
     _sbb_jobs:
       - { name: thumbs, enabled: "{{ storagebox_backup_thumbs_enabled | bool }}", args: thumbs, oncalendar: "{{ storagebox_backup_thumbs_oncalendar }}",
           desc: "Mirror the immich thumbnails to the Storage Box" }
-      - { name: dumps, enabled: "{{ storagebox_backup_dumps_enabled | bool }}", args: dumps, oncalendar: "{{ storagebox_backup_dumps_oncalendar }}",
-          desc: "Database dumps to the Storage Box (every {{ storagebox_backup_dump_interval_days }} day(s), first set per {{ storagebox_backup_dump_window_days }}-day window kept)" }
+      - { name: set, enabled: "{{ storagebox_backup_set_enabled | bool }}", args: set, oncalendar: "{{ storagebox_backup_set_oncalendar }}",
+          desc: "Restore set onto the Storage Box (every {{ storagebox_backup_set_interval_days }} day(s), first set per {{ storagebox_backup_set_window_days }}-day window kept)" }
   block:
     - name: Require the Storage Box
       ansible.builtin.assert:
@@ -22,9 +22,39 @@
         group: root
         mode: "0750"
 
-    - name: Ensure the dump work dir exists (root only)
+    # The set job was called "dumps" until Dec 2026 (the sets held only database dumps then):
+    # retire the old timer, its drop-in and unit files, keep what was fetched into the old work dir.
+    - name: Old job name - is the dumps timer still there
+      ansible.builtin.stat:
+        path: /etc/systemd/system/storagebox-backup-dumps.timer
+      register: _sbb_old_timer
+
+    - name: Old job name - stop and disable the dumps timer
+      ansible.builtin.systemd:
+        name: storagebox-backup-dumps.timer
+        enabled: false
+        state: stopped
+      when: _sbb_old_timer.stat.exists
+
+    - name: Old job name - remove the dumps units
       ansible.builtin.file:
-        path: "{{ storagebox_backup_dump_workdir }}"
+        path: "/etc/systemd/system/{{ item }}"
+        state: absent
+      loop:
+        - storagebox-backup-dumps.timer
+        - storagebox-backup-dumps.service
+        - storagebox-backup-dumps.service.d
+      register: _sbb_old_units
+
+    - name: Old job name - move the work dir
+      ansible.builtin.command: mv "{{ storagebox_backup_set_workdir | dirname }}/storagebox-dumps" "{{ storagebox_backup_set_workdir }}"
+      args:
+        removes: "{{ storagebox_backup_set_workdir | dirname }}/storagebox-dumps"
+        creates: "{{ storagebox_backup_set_workdir }}"
+
+    - name: Ensure the work dir exists (root only)
+      ansible.builtin.file:
+        path: "{{ storagebox_backup_set_workdir }}"
         state: directory
         owner: root
         group: root
@@ -78,7 +108,7 @@
         name: "storagebox-backup-{{ item.name }}.timer"
         enabled: "{{ item.enabled | bool }}"
         state: "{{ 'started' if (item.enabled | bool) else 'stopped' }}"
-        daemon_reload: "{{ _sbb_units.changed or _sbb_timers.changed }}"
+        daemon_reload: "{{ _sbb_units.changed or _sbb_timers.changed or _sbb_old_units.changed }}"
       loop: "{{ _sbb_jobs }}"
       loop_control:
         label: "{{ item.name }}"

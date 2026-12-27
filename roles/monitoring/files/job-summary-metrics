@@ -57,12 +57,12 @@ def pitr(lines):
     return ("base backup OK: %s" % ", ".join(ok) + (" · WAL %s segs" % "/".join(wal) if wal else "")) if ok else None
 
 
-def box_dumps(lines):
-    new = first(lines, r"dump set (\S+) on the box")
+def box_set(lines):
+    new = first(lines, r"restore set (\S+) on the box")
     if new:
         dumped = re.findall(r"dumped (\S+) \((\S+)\)", "\n".join(lines))
         return "new set %s (%s)" % (new, ", ".join("%s %s" % d for d in dumped))
-    m = first(lines, r"(newest dump set \S+ is \S+ old)", 1)
+    m = first(lines, r"(newest restore set \S+ is \S+ old)", 1)
     return ("skipped — " + m) if m else None
 
 
@@ -129,7 +129,7 @@ def trivy(_lines):
 RULES = {
     "docker-prune": docker_prune,
     "pg-pitr-backup": pitr,
-    "storagebox-backup-dumps": box_dumps,
+    "storagebox-backup-set": box_set,
     "storagebox-backup-thumbs": box_thumbs,
     "fstrim": fstrim,
     "snapper-timeline": snapper_timeline,
