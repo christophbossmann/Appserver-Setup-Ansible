@@ -67,6 +67,13 @@
       when: "'immich' in _br_restore"
       ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/immich_queue_missing_thumbs.yml"
 
+    # the restored database vs the files on the box and on disk, once over everything
+    - name: Immich — run the integrity checks over the whole library
+      when:
+        - "'immich' in _br_restore"
+        - immich_integrity_checks_enabled | default(true) | bool
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/immich_integrity_full_check.yml"
+
 
     - name: Immich — not in maintenance mode (a dump taken during an upgrade carries it)
       ansible.builtin.command: docker exec immich-server immich-admin disable-maintenance-mode
@@ -341,8 +348,10 @@
     msg: >-
       {{ _br_modes.items() | map('join', ':') | join(', ') }}{{ (' — restore set ' ~ _br_set) if (_br_restore | length > 0) else '' }}.
       Backups: {{ _br_bk.stdout_lines | default([]) | join('; ') }}.
-      {% if 'immich' in _br_restore %}Immich: encoded videos are not on the box — Administration ->
-      Job Queues -> Transcode Videos -> "Missing" rebuilds them. {% endif %}
+      {% if 'immich' in _br_restore %}Immich: encoded-video/ is not on the box — its motion-photo
+      clips come back with Administration -> Job Queues -> Extract Metadata -> "Missing" (or "All"
+      when the missing-files count does not drop); the integrity checks run over the whole
+      library in the background (Maintenance -> Integrity Report). {% endif %}
       {% if _br_restore | length > 0 and not _br_ak_done.stat.exists %}SSO: authentik was not
       restored — logins re-link by email/username on first use. {% endif %}
       Remove the *.before-* folders on the box by hand once everything checks out.

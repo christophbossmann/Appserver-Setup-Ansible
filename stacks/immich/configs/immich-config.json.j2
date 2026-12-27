@@ -25,5 +25,21 @@
   },
   "ffmpeg": {
     "acceptedVideoCodecs": {{ immich_accepted_video_codecs | default(['h264']) | to_json }}
+  },
+  "integrityChecks": {
+    "missingFiles": {
+      "enabled": {{ immich_integrity_checks_enabled | default(true) | lower }},
+      "cronExpression": "{{ immich_integrity_cron | default('0 3 * * *') }}"
+    },
+    "untrackedFiles": {
+      "enabled": {{ immich_integrity_checks_enabled | default(true) | lower }},
+      "cronExpression": "{{ immich_integrity_cron | default('0 3 * * *') }}"
+    },
+    "checksumFiles": {
+      "enabled": {{ immich_integrity_checks_enabled | default(true) | lower }},
+      "cronExpression": "{{ immich_integrity_cron | default('0 3 * * *') }}",
+      "timeLimit": {{ immich_integrity_checksum_time_limit_ms | default(3600000) | int }},
+      "percentageLimit": {{ immich_integrity_checksum_percentage | default(0.1) | float }}
+    }
   }
 }

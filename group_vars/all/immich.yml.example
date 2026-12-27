@@ -35,6 +35,18 @@ immich_telemetry_enabled: true
 # the Immich apps, Safari and Chrome/Edge (hardware decode); Firefox/Linux may not.
 # Copies that are no longer needed are removed by Immich's "Transcode Videos -> All" job.
 immich_accepted_video_codecs: [h264, hevc]
+# Immich's integrity checks (Administration -> Maintenance), set here so the UI's read-only
+# "config file" values are the repo's, not Immich's defaults. missing / untracked are cheap
+# (file stats). checksum reads every ORIGINAL in full — on a host with the originals on the
+# Storage Box that is box traffic through the rclone mount, so it is capped per run:
+# percentage 0.1 = a tenth of the library per night, the whole library every 10 nights
+# (Immich continues from a checkpoint); time limit 1 h. Immich's defaults: 1 (= 100 %), 1 h.
+# All three run once over everything after a fresh install and after a restore
+# (tasks/immich_integrity_full_check.yml; by hand: -e immich_integrity_full_check=true).
+immich_integrity_checks_enabled: true
+immich_integrity_cron: "0 3 * * *"            # host-local time of the immich container
+immich_integrity_checksum_percentage: 0.1     # 0.01 .. 1
+immich_integrity_checksum_time_limit_ms: 3600000
 # Pinned like the official release compose (valkey 9).
 immich_redis_image: "docker.io/valkey/valkey:9"
 
@@ -50,8 +62,8 @@ immich_upload_dir: "{{ data_root_business }}/immich"   # @immich_data subvolume 
 immich_timezone: "Europe/Berlin"
 
 # === Originals on the Storage Box (host-gated) ================================
-# Move the big, append-mostly ORIGINALS onto the Storage Box while thumbs/encoded-video
-# and the DB stay local (fast). Enable per host (host_vars: immich_originals_external: true)
+# Move the big, append-mostly ORIGINALS onto the Storage Box while thumbs and the DB stay
+# local (fast). Enable per host (host_vars: immich_originals_external: true)
 # — REQUIRES storagebox_enabled on that host. roles/immich_prep externalizes each listed
 # subdir of immich_upload_dir via a symlink to the box, and stacks/immich mounts the box
 # path into the container so the symlink resolves there.
@@ -64,7 +76,11 @@ immich_originals_external: false
 # Box path for immich's originals: <mount>[/<host root_path>]/immich. select drops an empty
 # root_path so it collapses to <mount>/immich when storagebox_root_path is unset.
 immich_storagebox_root: "{{ ([(storagebox_mountpoint | default('/mnt/storagebox')), (storagebox_root_path | default(''))] | select | join('/')) }}/immich"
-immich_external_subdirs: [library, upload]
+# encoded-video belongs on the box too: besides the (regenerable) transcodes it holds the
+# MOTION-PHOTO CLIPS (…-MP.mp4), which Immich stores there as ORIGINALS of the hidden video
+# assets — kept local, they are lost with the system disk (a restore cannot bring them back
+# from the set; Immich can re-extract them from the still images, hours of Extract Metadata).
+immich_external_subdirs: [library, upload, encoded-video]
 
 # === Public (external) exposure = SHARE LINKS ONLY ===========================
 # The PUBLIC route (immich.<global_host>) sits behind HTTP Basic Auth (see the

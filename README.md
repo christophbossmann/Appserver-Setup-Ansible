@@ -372,7 +372,11 @@ ansible-playbook playbooks/server-all.yml --limit <host> \
   transcodes. Immich extracts the clips again from the still images (Job Queues → Extract
   Metadata → Missing, or All when the count does not drop) and transcodes on demand (Transcode
   Videos → Missing; with `acceptedVideoCodecs` covering the originals it finds the same videos
-  every time and produces nothing — that is final, not a loop to repeat).
+  every time and produces nothing — that is final, not a loop to repeat). Immich's own
+  integrity checks (Maintenance → Integrity Report) run once over the whole library after a
+  restore and after a fresh install, in the background; the nightly ones are configured in the
+  repo (`immich_integrity_*` in `group_vars/all/immich.yml.example` — the checksum run is capped
+  to a share of the library per night because every original is read in full, box traffic).
 - **A run that breaks off** (lost SSH connection, a failed task): do not repeat it with the
   restore switches — `box_restore` refuses a second restore of an app that has its marker. Run
   `server-all.yml` again **without** `restore_apps`; every role is idempotent and the rest is

@@ -45,6 +45,15 @@
     - not ansible_check_mode
   ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/immich_queue_missing_thumbs.yml"
 
+# Once over the whole library after a fresh install (the admin was just created) — or by
+# hand, any time: -e immich_integrity_full_check=true (the restore does it by itself)
+- name: Immich — run the integrity checks over the whole library (fresh install / on request)
+  when:
+    - (immich_integrity_full_check | default(false) | bool) or (_immich_signup.status | default(0) == 201)
+    - immich_integrity_checks_enabled | default(true) | bool
+    - not ansible_check_mode
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/immich_integrity_full_check.yml"
+
 - name: Immich admin bootstrap result
   ansible.builtin.debug:
     msg: >-

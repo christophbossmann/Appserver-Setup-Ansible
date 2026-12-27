@@ -11,6 +11,9 @@
 #
 # thumbs/ + encoded-video/ are restored when the backup contains them (see
 # backup_immich_thumbs / backup_immich_encoded_video in group_vars/all/backup.yml);
+# with immich_restore_files=false they are pushed ALONE and additively (no --delete, nothing
+# stopped) — e.g. -e immich_restore_files=false -e immich_restore_db=false
+# -e immich_restore_thumbs=false puts just the motion-photo clips of encoded-video/ back;
 # otherwise the live ones are left untouched. AFTER a restore run Administration ->
 # Job Queues -> Generate Thumbnails -> "Missing" (cheap: fills only gaps). If the
 # backup had NO thumbs/, use "All" instead (else the grid shows "Error loading image").
@@ -87,6 +90,7 @@
     - name: Stop immich (server + ML) so the DB restore can drop/recreate cleanly
       ansible.builtin.command: "docker stop immich-server immich-machine-learning"
       changed_when: true
+      when: (immich_restore_db | bool) or (immich_restore_files | bool)
 
     - block:
         - name: Push the upload dir back over live (rsync --delete = live matches backup)
@@ -117,6 +121,24 @@
           delegate_to: localhost
           become: false
           when: immich_restore_files | bool
+
+        # Derived dirs ALONE (files=false): what the backup has of thumbs/ and encoded-video/
+        # is added to the live dirs — no --delete, immich keeps running. Through the symlink
+        # where the dir is externalized (rsync writes into the symlink's target).
+        - name: Push the derived dirs alone (additive, live stays as it is)
+          ansible.builtin.command:
+            argv: >-
+              {{ ['rsync', '-az', '--keep-dirlinks',
+                  '--no-owner', '--no-group', '--chmod=D755,F644',
+                  '-e', _ssh, '--rsync-path=sudo rsync',
+                  _src ~ '/immich/' ~ item ~ '/',
+                  _tgt_user ~ '@' ~ _tgt_host ~ ':' ~ immich_upload_dir ~ '/' ~ item ~ '/'] }}
+          delegate_to: localhost
+          become: false
+          loop: >-
+            {{ (['thumbs'] if (_restored_thumbs | bool) else [])
+               + (['encoded-video'] if (_derived_stat.results[1].stat.exists and (immich_restore_encoded_video | bool)) else []) }}
+          when: not (immich_restore_files | bool)
 
         - name: Push the DB dump up to the host
           ansible.builtin.command:
@@ -192,6 +214,12 @@
       when:
         - immich_restore_reimport_orphans | bool
         - immich_restore_db | bool
+
+    - name: Run the integrity checks over the whole library (restored DB vs files)
+      ansible.builtin.include_tasks: tasks/immich_integrity_full_check.yml
+      when:
+        - immich_restore_db | bool
+        - immich_integrity_checks_enabled | default(true) | bool
 
     - name: Done
       ansible.builtin.debug:

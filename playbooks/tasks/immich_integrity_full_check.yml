@@ -1,0 +1,49 @@
+---
+# Run Immich's three integrity checks (Administration -> Maintenance -> "Check All") once over
+# the WHOLE library, in the background: after a fresh install, after a restore, or by hand with
+# -e immich_integrity_full_check=true. The nightly runs come from the config file
+# (immich_integrity_*); the checksum run is capped there to a share of the library per run
+# (immich_integrity_checksum_percentage, continued from a checkpoint the next time), so the
+# full pass queues it ceil(1 / percentage) times — the queue runs them one after another
+# (concurrency 1), each continues where the previous one stopped, the last one covers the
+# rest. Nothing is repaired here: the reports land in the Maintenance page (red badge on a
+# tile = its asset has a missing file), the Immich dashboard in Grafana shows the counts.
+#
+# Logs in as the local admin (immich_bootstrap's break-glass account), POST /api/jobs is the
+# manual-job endpoint behind the "Check All" button.
+
+- name: Immich — log in as the local admin (integrity checks)
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ immich_port }}/api/auth/login"
+    method: POST
+    body_format: json
+    body: { email: "{{ immich_admin_email }}", password: "{{ vault_immich_admin_password }}" }
+    status_code: [201]
+  register: _ic_login
+  no_log: true
+  retries: 12
+  delay: 5
+  until: _ic_login.status | default(0) == 201
+
+- name: Immich — queue the integrity checks (missing, untracked, checksum × full library)
+  vars:
+    _ic_checksum_runs: "{{ (1 / (immich_integrity_checksum_percentage | default(0.1) | float)) | round(0, 'ceil') | int }}"
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ immich_port }}/api/jobs"
+    method: POST
+    headers: { Authorization: "Bearer {{ _ic_login.json.accessToken }}" }
+    body_format: json
+    body: { name: "{{ item }}" }
+    status_code: [200, 201, 204]
+  loop: >-
+    {{ ['integrity-missing-files', 'integrity-untracked-files']
+       + (['integrity-checksum-mismatch'] * (_ic_checksum_runs | int)) }}
+  no_log: true   # the bearer token
+  changed_when: true
+
+- name: Immich — integrity checks queued
+  ansible.builtin.debug:
+    msg: >-
+      Immich checks the whole library in the background (missing files, untracked files,
+      checksums in {{ (1 / (immich_integrity_checksum_percentage | default(0.1) | float)) | round(0, 'ceil') | int }}
+      consecutive runs) — results: Administration -> Maintenance -> Integrity Report.
