@@ -226,6 +226,8 @@ monitoring_alert_critical_services:
   - nextcloud
   - immich
   - postgres-business
+  - postgres-immich
+  - postgres-nextcloud
   - prometheus
   - grafana
   - ntfy

@@ -9,17 +9,19 @@
 #                                   # maintenance mode); the way back is recorded for 72 h —
 #                                   # upgrade-rollback.yml -e rollback_service=immich, or the portal
 #
-# Same shared-instance reasoning as nextcloud-upgrade.yml: immich + nextcloud share
-# `postgres-business`, and a rollback puts the WHOLE instance back (both DBs). So nextcloud is
-# put into maintenance for the whole window (it isn't being upgraded, so it simply stays
-# frozen), immich gets the new image, runs its own startup migrations, and is verified.
+# The database: immich's instance (immich_db_host — its own postgres-immich after the split,
+# or the shared postgres-business before it). A rollback puts the WHOLE instance back; while
+# nextcloud still shares it, nextcloud is put into maintenance for the whole window (it isn't
+# being upgraded, so it simply stays frozen) — on its own instance it is not touched at all.
+# Immich gets the new image, runs its own startup migrations, and is verified.
 #
 # Order of events, and what a failure at each point means:
 #   1. The new images are PULLED first. Fails the registry (rate limit, outage), nothing has
 #      happened yet: no maintenance mode, no anchor, no rollback — just retry later.
-#   2. Both apps are frozen, the anchor is taken: a restore point in the database, a WAL
-#      switch, a CHECKPOINT, then btrfs snapshots of the volumes the catalog lists for immich
-#      (the database volume business_db + both apps' data; tasks/rollback_prepare.yml).
+#   2. The apps on the instance are frozen, the anchor is taken: a restore point in the
+#      database, a WAL switch, a CHECKPOINT, then btrfs snapshots of the volumes the catalog
+#      lists for immich (the database volume + the data of the apps on the instance;
+#      tasks/rollback_prepare.yml).
 #   3. The new container is started (_upgrade_touched). From here on a failure rolls back:
 #      the database volume goes back to its anchor snapshot (tasks/db_snapshot_rollback.yml —
 #      a rename + clone, nothing rewritten; PITR to the restore point only where the host has
@@ -46,10 +48,11 @@
     force_rollback: false           # DRILL: roll back at the end even on success
     upgrade_no_rollback: false      # DEBUG: on failure leave the failed state, record the way back
     upgrade_health_retries: 60      # health poll attempts (x5s); lower for drills
-    _biz: postgres-business
+    _biz: "{{ immich_db_host | default('postgres-business') }}"                       # immich's database instance
+    _shared: "{{ (immich_db_host | default('postgres-business')) == (nextcloud_db_host | default('postgres-business')) }}"   # nextcloud on the same one?
     _occ: ["docker", "exec", "-u", "www-data", "nextcloud", "php", "occ"]
     _immadm: ["docker", "exec", "immich-server", "immich-admin"]
-    _psql: ["docker", "exec", "postgres-business", "psql", "-U", "{{ postgres_business_user }}", "-v", "ON_ERROR_STOP=1", "-XAt"]
+    _psql: ["docker", "exec", "{{ immich_db_host | default('postgres-business') }}", "psql", "-U", "{{ immich_db_admin_user | default(postgres_business_user) }}", "-v", "ON_ERROR_STOP=1", "-XAt"]
   tasks:
     - name: Safety guard
       ansible.builtin.assert:
@@ -85,18 +88,19 @@
       delay: 30
       changed_when: true
 
-    # ---- 2. QUIESCE BOTH APPS + ANCHOR ---------------------------------------------------
-    - name: Nextcloud into maintenance mode (frozen for the whole immich window)
+    # ---- 2. QUIESCE THE APPS ON THE INSTANCE + ANCHOR ------------------------------------
+    - name: Nextcloud into maintenance mode (shares the instance — frozen for the whole immich window)
       ansible.builtin.command:
         argv: "{{ _occ + ['maintenance:mode', '--on'] }}"
       changed_when: true
+      when: _shared | bool
 
     - name: Immich into its native maintenance mode (write-freeze; the new container inherits it from the DB)
       ansible.builtin.command:
         argv: "{{ _immadm + ['enable-maintenance-mode'] }}"
       changed_when: true
 
-    - name: Capture the anchor time (UTC, from the business instance itself)
+    - name: Capture the anchor time (UTC, from the database instance itself)
       ansible.builtin.command:
         argv: "{{ _psql + ['-c', \"select to_char(now() at time zone 'utc','YYYY-MM-DD HH24:MI:SS')\"] }}"
       register: _anchor
@@ -115,8 +119,8 @@
         argv: "{{ _psql + ['-c', \"select pg_create_restore_point('\" ~ _pitr_restore_point ~ \"')\", '-c', 'select pg_switch_wal()', '-c', 'checkpoint'] }}"
       changed_when: false
 
-    # The snapshots the rollback works with (database volume + both apps' data), taken at
-    # this very moment (tasks/rollback_prepare.yml -> _rb_snapshots).
+    # The snapshots the rollback works with (database volume + the data of the apps on the
+    # instance), taken at this very moment (tasks/rollback_prepare.yml -> _rb_snapshots).
     - name: Snapshot the volumes for the rollback
       ansible.builtin.include_tasks: tasks/rollback_prepare.yml
       vars:
@@ -169,7 +173,7 @@
           changed_when: false
           failed_when: immich_upgrade_version not in _iimg.stdout
 
-        - name: Verify the business DB is readable through immich's schema
+        - name: Verify the database is readable through immich's schema
           ansible.builtin.command:
             argv: "{{ _psql + ['-d', immich_db_name, '-c', 'select count(*) from asset'] }}"
           register: _assets
@@ -211,7 +215,7 @@
             rb_var: immich_version
             rb_file: immich.yml
             rb_anchor: "{{ _pitr_target }}"
-            rb_pitr: postgres-business
+            rb_pitr: "{{ _biz }}"
             rb_snapshots: "{{ _rb_snapshots | default({}) }}"
           when: not (force_rollback | default(false) | bool)
 
@@ -222,7 +226,7 @@
 
         - name: Drill complete
           ansible.builtin.debug:
-            msg: "force_rollback drill complete — immich rolled back to {{ _rollback_version }} (business instance back at the anchor {{ _pitr_target }})."
+            msg: "force_rollback drill complete — immich rolled back to {{ _rollback_version }} ({{ _biz }} back at the anchor {{ _pitr_target }})."
           when: force_rollback | default(false) | bool
 
       rescue:
@@ -251,13 +255,13 @@
             rb_var: immich_version
             rb_file: immich.yml
             rb_anchor: "{{ _pitr_target }}"
-            rb_pitr: postgres-business
+            rb_pitr: "{{ _biz }}"
             rb_snapshots: "{{ _rb_snapshots | default({}) }}"
           when: _left_as_is | default(false) | bool
 
         - name: Upgrade FAILED — rolling back
           ansible.builtin.debug:
-            msg: "Immich upgrade failed. Business instance back to its anchor snapshot ({{ _pitr_target }}), redeploying {{ _rollback_version }}."
+            msg: "Immich upgrade failed. {{ _biz }} back to its anchor snapshot ({{ _pitr_target }}), redeploying {{ _rollback_version }}."
           when: _upgrade_touched | bool and not (upgrade_no_rollback | bool)
 
         - name: Roll back (shared steps — same as the force_rollback drill)
@@ -271,12 +275,12 @@
               Immich upgrade to {{ immich_upgrade_version }} FAILED before anything changed — nothing rolled back.
               {% elif _left_as_is | default(false) | bool %}
               Immich upgrade to {{ immich_upgrade_version }} FAILED and was LEFT AS IT IS (upgrade_no_rollback):
-              both apps stay in maintenance mode, the business instance holds what the upgrade did.
+              the apps on {{ _biz }} stay in maintenance mode, the instance holds what the upgrade did.
               Way back (72 h): ansible-playbook playbooks/upgrade-rollback.yml -e rollback_service=immich
               -e upgrade_confirm=YES, or the portal's "roll back" link.
               {% else %}
               Immich upgrade to {{ immich_upgrade_version }} FAILED and was rolled back to
-              {{ _rollback_version }} (business instance back at the anchor {{ _pitr_target }}).
+              {{ _rollback_version }} ({{ _biz }} back at the anchor {{ _pitr_target }}).
               {% endif %}
               Investigate before retrying.
 
@@ -286,7 +290,7 @@
       always:
         - name: Is the database reachable?
           ansible.builtin.command:
-            argv: [docker, exec, "{{ _biz }}", pg_isready, -U, "{{ postgres_business_user }}"]
+            argv: [docker, exec, "{{ _biz }}", pg_isready, -U, "{{ immich_db_admin_user | default(postgres_business_user) }}"]
           register: _db_ok
           changed_when: false
           failed_when: false
@@ -302,21 +306,21 @@
           failed_when: false
           when: _lift | bool
 
-        - name: Resume nextcloud (maintenance off)
+        - name: Resume nextcloud (maintenance off — it shares the instance)
           ansible.builtin.command:
             argv: "{{ _occ + ['maintenance:mode', '--off'] }}"
           changed_when: true
           failed_when: false
-          when: _lift | bool
+          when: (_lift | bool) and (_shared | bool)
 
         - name: MAINTENANCE MODE LEFT ON
           ansible.builtin.debug:
             msg: >-
-              Immich and nextcloud STAY in maintenance mode:
+              Immich{{ ' and nextcloud' if _shared | bool else '' }} STAY{{ 'S' if not (_shared | bool) else '' }} in maintenance mode:
               {{ 'the failed upgrade was left as it is (upgrade_no_rollback) — roll back with upgrade-rollback.yml or the portal, or finish the upgrade by hand'
                  if (_left_as_is | default(false) | bool) else
                  ('the rollback failed (see above)' if (_rollback_failed | default(false) | bool) else 'the database is not reachable') }}.
               {{ '' if (_left_as_is | default(false) | bool) else
-                 'Decide on the database first (postgres-pitr-restore.yml to the anchor ' ~ _pitr_target ~ ', or snapshot -c business_db rollback <N>), then' }}
-              lift it: immich-admin disable-maintenance-mode, occ maintenance:mode --off.
+                 'Decide on the database first (postgres-pitr-restore.yml to the anchor ' ~ _pitr_target ~ ', or snapshot -c ' ~ (immich_db_volume | default('business_db')) ~ ' rollback <N>), then' }}
+              lift it: immich-admin disable-maintenance-mode{{ ', occ maintenance:mode --off' if _shared | bool else '' }}.
           when: not (_lift | bool)

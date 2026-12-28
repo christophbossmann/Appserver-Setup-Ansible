@@ -309,7 +309,7 @@ def request_options(svc, version, options):
         if o != "no_rollback":
             raise Refused("unknown option %r" % o)
     if "no_rollback" in opts and (not svc.get("pitr") or version == "rollback"):
-        raise Refused("no_rollback is only for the database-backed upgrades (immich, nextcloud, authentik, postgres_business)")
+        raise Refused("no_rollback is only for the database-backed upgrades (immich, nextcloud, authentik, postgres_business, postgres_immich, postgres_nextcloud)")
     return opts
 
 
@@ -1350,6 +1350,11 @@ LOSS = {
                          "do their data volumes (snapshots taken at that moment). Photos uploaded to Immich since then "
                          "are imported again afterwards (they stay, albums / favourites / faces set since then do not). "
                          "Nextcloud files changed since then are lost.",
+    "postgres-immich": "the Immich database goes back to that moment, and so does its data volume (snapshot taken at "
+                       "that moment). Photos uploaded since then are imported again afterwards (they stay, albums / "
+                       "favourites / faces set since then do not). Nextcloud is not affected (own instance).",
+    "postgres-nextcloud": "the Nextcloud database goes back to that moment, and so does its data volume (snapshot "
+                          "taken at that moment): files changed since then are lost. Immich is not affected (own instance).",
     "authentik": "the Authentik database goes back to that moment: logins, sessions and second factors set up since "
                  "then are lost.",
 }

@@ -1,5 +1,5 @@
 ---
-# Roll the business instance + nextcloud back to the pre-upgrade anchor. Included by
+# Roll nextcloud's database instance (nextcloud_db_host) + nextcloud back to the pre-upgrade anchor. Included by
 # nextcloud-upgrade.yml from BOTH the rescue (on failure) and the force_rollback drill
 # path (after a successful upgrade). Does NOT fail the play on its own — the caller decides
 # that (a database rollback that fails does, see db_snapshot_rollback.yml).
@@ -9,24 +9,24 @@
   ansible.builtin.shell: "{{ _occ | join(' ') }} maintenance:mode --on || true; docker stop nextcloud nextcloud-cron || true"
   changed_when: true
 
-- name: Roll the business instance back to the anchor snapshot
+- name: Roll the database instance back to the anchor snapshot
   ansible.builtin.include_tasks: db_snapshot_rollback.yml
   vars:
-    dsr_instance: postgres-business
-    dsr_config: business_db
-    dsr_number: "{{ _rb_snapshots.business_db }}"
-  when: _rb_snapshots.business_db is defined
+    dsr_instance: "{{ nextcloud_db_host | default('postgres-business') }}"
+    dsr_config: "{{ nextcloud_db_volume | default('business_db') }}"
+    dsr_number: "{{ _rb_snapshots[nextcloud_db_volume | default('business_db')] }}"
+  when: (nextcloud_db_volume | default('business_db')) in _rb_snapshots
 
-# No snapshot of the database volume (no snapper config business_db on this host): PITR to the
+# No snapshot of the database volume (no snapper config for it on this host): PITR to the
 # restore point set at the anchor instead.
-- name: Roll the business instance back by PITR (no anchor snapshot on this host)
+- name: Roll the database instance back by PITR (no anchor snapshot on this host)
   ansible.builtin.include_tasks: pitr_restore.yml
   vars:
-    pitr_instance: postgres-business
+    pitr_instance: "{{ nextcloud_db_host | default('postgres-business') }}"
     pitr_target_time: "{{ _pitr_target }}"
     pitr_target_name: "{{ _pitr_restore_point | default('') }}"
     pitr_keep_old: false
-  when: _rb_snapshots.business_db is not defined
+  when: (nextcloud_db_volume | default('business_db')) not in _rb_snapshots
 
 # The upgraded CODE sits in the persistent html dir; the old image will not start on it
 # ("downgrading is not supported"). Swap the pre-upgrade copy back in (code + config +

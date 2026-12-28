@@ -25,8 +25,9 @@ machine. Most day-to-day work is `server-all.yml` with `--tags`.
 
 | Playbook | What it does |
 |---|---|
-| **`server-all.yml`** | The main site playbook — installs/converges **everything** (all `stacks/` + roles: postgres, postgres-business, authentik, immich, nextcloud, n8n, komodo, pgadmin, monitoring, caddy, PITR, backups, …). Idempotent; scope with `--tags`. |
+| **`server-all.yml`** | The main site playbook — installs/converges **everything** (all `stacks/` + roles: postgres, postgres-business / postgres-immich / postgres-nextcloud, authentik, immich, nextcloud, n8n, komodo, pgadmin, monitoring, caddy, PITR, backups, …). Idempotent; scope with `--tags`. |
 | **`server-base.yml`** | Base machine setup only: hardening, users, Docker, Tailscale. Run once per new host before `server-all.yml`. |
+| **`postgres-split-migrate.yml`** | Step 1 of the **database split**: moves ONE business app's database from the shared `postgres-business` to the app's own instance (`postgres-immich` / `postgres-nextcloud`, deployed before by `server-all.yml` with `postgres_<app>_enabled: true`). Freezes + stops the app, `pg_dump` → role/db/extensions on the target → `pg_restore` → redeploys the app pointing there → verifies (row count, API/occ) → persists `<app>_db_instance` in the private config → fresh PITR base backup. On failure the app goes back on the old instance. Afterwards re-run `server-all.yml --tags backup,monitoring,local_upgrade` (backup scripts, storage collector and portal render the DB host at deploy time). The old database stays as the fallback until step 2 (`postgres_business_enabled: false`). `-e migrate_app=<immich\|nextcloud> -e migrate_confirm=YES [-e migrate_force=true]` |
 | **`os-catchup.yml`** | Repair and update the OS of a server that comes from an older state (a snapshot rolled back, a fresh install from an old image) BEFORE the deploy: finish interrupted installs, remove packages stuck half-installed (never the running kernel), dist-upgrade, reboot if required. A no-op on a current server. `--limit <host> [-e catchup_reboot=false]` |
 | **`server-proxy.yml`** | Installs Caddy + the `cloudflared` package. Attaches a Cloudflare tunnel only with `-e cloudflared_service_install=true -e cloudflared_tunnel_connector_token=…`. |
 | **`server-immich.yml`** | Test/subset: postgres + immich + immich_uploader only. |
@@ -64,12 +65,12 @@ restore-thumbs | fetch-set | set --force`.
 |---|---|
 | **`nextcloud-restore.yml`** | Restore Nextcloud from the **restic** repo (cloud). Guard: `-e nc_restore_confirm=YES`. Destructive; maintenance-mode → restic restore → rsync data+config → `pg_restore --clean` → ownership safety-net → `files:scan`. |
 | **`nextcloud-restore-local.yml`** | Same, but restores from the **local** `./backups/<host>/nextcloud/` pulled by `backup-pull.yml` (no restic needed). |
-| **`immich-restore-local.yml`** | Restore Immich from the **local** `./backups/<host>/immich/`. Guard: `-e immich_restore_confirm=YES`. Stops immich → rsync the upload dir back (`--delete`) → `pg_restore --clean` the `immich` DB on `postgres-business` (ownership safety-net) → restart + wait healthy. Scope with `-e immich_restore_files=false` / `-e immich_restore_db=false`. Only touches the immich DB, so Nextcloud (same instance) is unaffected. |
+| **`immich-restore-local.yml`** | Restore Immich from the **local** `./backups/<host>/immich/`. Guard: `-e immich_restore_confirm=YES`. Stops immich → rsync the upload dir back (`--delete`) → `pg_restore --clean` the `immich` DB on its instance (`immich_db_host`; ownership safety-net) → restart + wait healthy. Scope with `-e immich_restore_files=false` / `-e immich_restore_db=false`. Only touches the immich DB, so Nextcloud is unaffected. |
 | **`postgres-pitr-restore.yml`** | **DESTRUCTIVE** Point-in-Time Recovery of one postgres instance (whole cluster) to a target time from base backup + WAL. `-e pitr_instance=<name> -e pitr_target_time='YYYY-MM-DD HH:MM:SS+00' -e pitr_confirm=YES`. Also the manual rollback lever for a botched upgrade. |
 | **`postgres-pitr-undo.yml`** | Puts the **pre-restore data dir back** after a PITR (manual or upgrade rollback) that could not reach its target and left the instance restarting in archive recovery (`recovery ended before configured recovery target was reached`). The failed restore is kept as `<data dir>-failed-pitr-<stamp>`. `-e pitr_instance=<name> -e pitr_undo_confirm=YES [-e pitr_pre_dir=<dir>]`. Lift the apps' maintenance mode yourself afterwards. |
 
 > Immich's cloud restore (from restic) isn't a dedicated playbook yet — the local one
-> above + PITR on `postgres-business` + the restic `immich` job cover recovery. After any
+> above + PITR on Immich's instance + the restic `immich` job cover recovery. After any
 > immich DB restore/rollback, `isAdmin` reverts to the backup era; it self-heals on the
 > next Authentik login (immich_role claim), or use `immich-admin grant-admin` as break-glass.
 
@@ -83,22 +84,24 @@ passed.
 
 | Playbook | Upgrades | Way back |
 |---|---|---|
-| **`immich-upgrade.yml`** | Immich. `-e immich_upgrade_version=<tag>` | the `business_db` volume back to its anchor snapshot + old image |
-| **`nextcloud-upgrade.yml`** | Nextcloud, **one major at a time**. `-e nextcloud_upgrade_version=<tag>` | the `business_db` volume back to its anchor snapshot + the pre-upgrade program dir (`html`: the official image keeps the code there, and the old image refuses to start on newer code) + old image |
+| **`immich-upgrade.yml`** | Immich. `-e immich_upgrade_version=<tag>` | its database instance's volume (`immich_db_volume`) back to its anchor snapshot + old image |
+| **`nextcloud-upgrade.yml`** | Nextcloud, **one major at a time**. `-e nextcloud_upgrade_version=<tag>` | its database instance's volume (`nextcloud_db_volume`) back to its anchor snapshot + the pre-upgrade program dir (`html`: the official image keeps the code there, and the old image refuses to start on newer code) + old image |
 | **`authentik-upgrade.yml`** | Authentik server, worker and LDAP outpost together. `-e authentik_upgrade_version=<tag>` | the `authentik` volume (database, media, certs) back to its anchor snapshot + old images |
-| **`postgres-business-upgrade.yml`** | The shared database **image** of immich + nextcloud within the same Postgres major: Postgres minor, OS packages, pgvector/VectorChord. Runs `ALTER EXTENSION … UPDATE` and rebuilds the VectorChord indexes. `-e postgres_business_upgrade_version=<tag>` | old image first, then the `business_db` volume back to its anchor snapshot |
+| **`postgres-instance-upgrade.yml`** | The database **image** of a business instance (`postgres-business`, `postgres-immich` or `postgres-nextcloud`) within the same Postgres major: Postgres minor, OS packages, pgvector/VectorChord where present. Runs `ALTER EXTENSION … UPDATE` and rebuilds the VectorChord indexes; only the apps on that instance are frozen and verified. `-e postgres_<business\|immich\|nextcloud>_upgrade_version=<tag>` | old image first, then the instance's volume back to its anchor snapshot |
 | **`stack-upgrade.yml`** | Everything without a database of its own (grafana, prometheus, exporters, cadvisor, dozzle, headplane) and services with file-based state (headscale, acme-dns: the state dir is copied before and put back). `-e upgrade_service=<name> -e upgrade_version=<tag>` | previous image (+ state copy) |
 | **`host-upgrade.yml`** | The server itself: all apt sources (Docker, Tailscale, Ubuntu), a newer **Caddy** build with the same DNS plugins (validated against the live Caddyfile before it is swapped in), optionally a reboot. `-e host_upgrade_mode=packages \| packages-reboot \| reboot` | snapper pre/post snapshot pair of `/`; the previous Caddy binary is put back automatically if Caddy does not come up |
 
-All of them need `-e upgrade_confirm=YES`. Because Nextcloud **and** Immich share the
-`postgres-business` instance, both are write-frozen (maintenance mode) whenever that
-instance could be rolled back — in the immich, nextcloud and postgres-business upgrades.
+All of them need `-e upgrade_confirm=YES`. A rollback puts the app's database **instance**
+back as a whole, so every app on that instance is write-frozen (maintenance mode) whenever it
+could be rolled back: while Nextcloud **and** Immich still share `postgres-business`, both
+are, in the immich, nextcloud and postgres-business upgrades; on their own instances (the
+split, `group_vars/all/postgres.yml`) only the app being upgraded is.
 
 Shared options:
 - **`-e force_rollback=true`** — DRILL: roll back at the end **even on success**. Run this
   once before trusting a playbook with a real upgrade; it exercises the whole way back.
   (Not for `host-upgrade.yml`.)
-- **`-e upgrade_no_rollback=true`** — DEBUG (immich, nextcloud, authentik, postgres-business):
+- **`-e upgrade_no_rollback=true`** — DEBUG (immich, nextcloud, authentik, the postgres instances):
   on failure **nothing is rolled back**; the failed state stays for inspection, immich and
   nextcloud stay in maintenance mode (authentik: as the failed upgrade left it), and the way
   back is recorded like after a kept upgrade — `upgrade-rollback.yml -e rollback_service=<svc>`
@@ -149,7 +152,7 @@ ansible-playbook playbooks/upgrade-rollback.yml --limit myserver -e rollback_ser
 
 | Service | How |
 |---|---|
-| immich, nextcloud, postgres_business | They share the `postgres-business` instance, so it goes back **as a whole** (its `business_db` volume to the snapshot taken at the upgrade's anchor; PITR only for a record from before that snapshot existed) — both apps lose their database changes since then. Their data volumes go back to btrfs snapshots taken at the anchor (catalog `snapshots:`), so files and database match. Immich originals on the Storage Box uploaded since are imported again. Any other service on the instance upgraded after the anchor goes back with it. |
+| immich, nextcloud, postgres_business, postgres_immich, postgres_nextcloud | The postgres instance behind the service goes back **as a whole** (its volume to the snapshot taken at the upgrade's anchor; PITR only for a record from before that snapshot existed) — every app on that instance loses its database changes since then: both apps while they still share `postgres-business`, only the one app on its own instance. The data volumes of the apps on it go back to btrfs snapshots taken at the anchor (catalog `snapshots:`), so files and database match. Immich originals on the Storage Box uploaded since are imported again. Any other service on the instance upgraded after the anchor goes back with it. |
 | authentik | Its `authentik` volume (database, media, certs) back to the anchor snapshot + the previous images. |
 | everything else | The previous image, plus the state copy taken before the upgrade (catalog `state_paths:`). |
 
@@ -185,7 +188,7 @@ the repo win on purpose.
 |---|---|
 | `db_snapshot_rollback.yml` | the upgrade rollbacks and `upgrade-rollback.yml` — a postgres instance's volume back to its anchor snapshot (rename + clone via `volume_snapshot_rollback.yml`), start, verify, WAL archive rotated + fresh base backup, old subvolume deleted; puts the old subvolume back and fails if the instance does not come up. |
 | `pitr_restore.yml` | `postgres-pitr-restore.yml`, and the upgrade rollbacks as the fallback where the host has no snapshot of the volume — the actual PITR steps (move data dir aside → extract base + WAL → recover to a time or restore point → fresh base on the new timeline); puts the old data dir back and fails if recovery does not finish. |
-| `nextcloud_rollback.yml`, `immich_rollback.yml`, `authentik_rollback.yml`, `postgres_business_rollback.yml` | the respective upgrade's rescue **and** its `force_rollback` path. |
+| `nextcloud_rollback.yml`, `immich_rollback.yml`, `authentik_rollback.yml`, `postgres_instance_rollback.yml` | the respective upgrade's rescue **and** its `force_rollback` path. |
 | `stack_upgrade_deploy.yml`, `stack_upgrade_rollback.yml` | `stack-upgrade.yml`: (re)deploy + verify, used for the upgrade and for the rollback alike. |
 | `rollback_prepare.yml`, `rollback_record.yml`, `volume_snapshot_rollback.yml` | the late rollback: snapshots at the anchor, the record, swapping a data volume back. |
 | `record_version.yml`, `adopt_host_versions.yml` | version records on the host and their reconciliation with the private config (see above). |

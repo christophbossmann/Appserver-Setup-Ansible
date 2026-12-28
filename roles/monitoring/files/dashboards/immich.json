@@ -1071,7 +1071,7 @@
     },
     {
       "type": "row",
-      "title": "Database backups (PITR) \u2014 postgres-business (Immich DB)",
+      "title": "Database backups (PITR) \u2014 the instance holding the Immich DB (postgres-business / postgres-immich)",
       "id": 20,
       "collapsed": false,
       "gridPos": {
@@ -1142,7 +1142,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (instance) (pitr_base_backups{instance=\"postgres-business\"})",
+          "expr": "max by (instance) (pitr_base_backups{instance=~\"postgres-business|postgres-immich\"})",
           "refId": "A",
           "instant": true
         }
@@ -1204,7 +1204,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (instance) (pitr_base_oldest_timestamp_seconds{instance=\"postgres-business\"}) * 1000",
+          "expr": "max by (instance) (pitr_base_oldest_timestamp_seconds{instance=~\"postgres-business|postgres-immich\"}) * 1000",
           "refId": "A",
           "instant": true
         }
@@ -1274,7 +1274,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "time() - max by (instance) (pitr_base_newest_timestamp_seconds{instance=\"postgres-business\"})",
+          "expr": "time() - max by (instance) (pitr_base_newest_timestamp_seconds{instance=~\"postgres-business|postgres-immich\"})",
           "refId": "A",
           "instant": true
         }
@@ -1344,7 +1344,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "time() - max by (instance) (pitr_wal_last_archived_timestamp_seconds{instance=\"postgres-business\"})",
+          "expr": "time() - max by (instance) (pitr_wal_last_archived_timestamp_seconds{instance=~\"postgres-business|postgres-immich\"})",
           "refId": "A",
           "instant": true
         }
@@ -1406,7 +1406,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "max by (instance) (pitr_archive_bytes{instance=\"postgres-business\"})",
+          "expr": "max by (instance) (pitr_archive_bytes{instance=~\"postgres-business|postgres-immich\"})",
           "refId": "A",
           "instant": true
         }

@@ -16,7 +16,7 @@
 - name: Immich — assets whose thumbnail files are missing on disk
   ansible.builtin.shell: |
     set -o pipefail
-    docker exec {{ postgres_business_container | default('postgres-business') }} psql -U {{ postgres_business_user }} -d {{ immich_db_name }} -At -F ' ' \
+    docker exec {{ immich_db_host | default('postgres-business') }} psql -U {{ immich_db_admin_user | default(postgres_business_user) }} -d {{ immich_db_name }} -At -F ' ' \
       -c "SELECT \"assetId\", path FROM asset_file WHERE type IN ('preview','thumbnail')" \
     | while read -r id p; do [ -e "{{ immich_upload_dir }}${p#/data}" ] || echo "$id"; done | sort -u
   args: { executable: /bin/bash }

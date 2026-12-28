@@ -22,26 +22,69 @@ postgres_user: "n8n"
 postgres_password: "{{ vault_postgres_password }}"
 postgres_db: "n8n"
 
-# === Business Postgres instance (nextcloud + immich) =========================
-# A SECOND instance so the important business apps (Nextcloud + Immich) can be
-# PITR-rolled-back / upgraded independently of the shared n8n/experimental one.
-# Needs the vectorchord image (Immich). n8n stays on the `postgres` instance above.
+# === Business Postgres instance (nextcloud + immich) — BEING SPLIT ==========
+# The SHARED instance both business apps started on. It is being replaced by one instance
+# per app (postgres-immich, postgres-nextcloud below): when Immich has a problem, Nextcloud
+# (used by the whole family) must not be affected, and the two databases have different
+# needs (Immich: the VectorChord image, lots of WAL on imports; Nextcloud: a small OLTP
+# load on plain Postgres). Migration: playbooks/postgres-split-migrate.yml, one app at a
+# time; this instance keeps running until both apps are off it, then
+# postgres_business_enabled: false retires it (data stays until deleted by hand).
+# n8n stays on the `postgres` instance above.
+postgres_business_enabled: true                        # false = stop the stack (step 2 of the split)
 postgres_business_image: "{{ postgres_image }}"        # vectorchord (immich needs it)
-# Upgrade with playbooks/postgres-business-upgrade.yml (same Postgres major; updates the
-# extensions + reindexes, PITR rollback) — it writes the full image reference here.
+# Upgrade with playbooks/postgres-instance-upgrade.yml (same Postgres major; updates the
+# extensions + reindexes, snapshot rollback) — it writes the full image reference here.
 postgres_business_container: postgres-business
 postgres_business_user: "business"                    # instance superuser (bootstrap only)
 postgres_business_password: "{{ vault_postgres_business_password }}"
 postgres_business_db: "business"
 postgres_business_data_dir: "{{ data_root_business }}/db/data"   # business DB subvolume (@business_db); PGDATA in data/ so .snapshots stays out of PGDATA
+postgres_business_volume: business_db                  # snapper config of the volume holding its data dir (upgrade rollbacks)
 postgres_business_port: 5434                           # host loopback (5432=shared)
-# App DB host + admin creds: nextcloud & immich point here (default was `postgres`).
-nextcloud_db_host: "{{ postgres_business_container }}"
-nextcloud_db_admin_user: "{{ postgres_business_user }}"
-nextcloud_db_admin_password: "{{ postgres_business_password }}"
-immich_db_host: "{{ postgres_business_container }}"
-immich_db_admin_user: "{{ postgres_business_user }}"
-immich_db_admin_password: "{{ postgres_business_password }}"
+
+# === Per-app Postgres instances ==============================================
+# One instance per business app; both OFF until the split is rolled out (step 1: enable,
+# deploy, migrate — see postgres-split-migrate.yml). Same layout as the business instance:
+# own data subvolume (storage.yml: immich_db / nextcloud_db), PGDATA in data/, loopback port,
+# PITR entry below, nightly dump of the database inside (roles/storagebox_backup).
+postgres_immich_enabled: false
+postgres_immich_image: "{{ postgres_image }}"          # vectorchord — Immich needs it
+postgres_immich_container: postgres-immich
+postgres_immich_user: "immich_admin"                   # instance superuser (bootstrap, dumps, PITR)
+postgres_immich_password: "{{ vault_postgres_immich_password }}"
+postgres_immich_db: "immich_admin"                     # maintenance DB named like the superuser (psql without -d lands there — every tool here relies on that, as business/business does)
+postgres_immich_data_dir: "{{ data_root_business }}/immich-db/data"
+postgres_immich_volume: immich_db
+postgres_immich_port: 5436
+
+postgres_nextcloud_enabled: false
+postgres_nextcloud_image: "postgres:{{ postgres_version }}"   # plain Postgres — no vector extensions needed
+postgres_nextcloud_container: postgres-nextcloud
+postgres_nextcloud_user: "nextcloud_admin"
+postgres_nextcloud_password: "{{ vault_postgres_nextcloud_password }}"
+postgres_nextcloud_db: "nextcloud_admin"               # same convention
+postgres_nextcloud_data_dir: "{{ data_root_business }}/nextcloud-db/data"
+postgres_nextcloud_volume: nextcloud_db
+postgres_nextcloud_port: 5437
+
+# === Which instance each app uses ============================================
+# ONE switch per app: `business` (the shared instance) or the app's own (`immich` /
+# `nextcloud`). Everything else — DB host, admin credentials, the volume an upgrade
+# rollback swaps, the PITR instance, where the nightly dump runs — follows from it.
+# Flipped by playbooks/postgres-split-migrate.yml AFTER the data was moved and verified;
+# do not flip it by hand on a host with data (the app would start on an empty database).
+immich_db_instance: business
+nextcloud_db_instance: business
+immich_db_host: "{{ lookup('vars', 'postgres_' ~ immich_db_instance ~ '_container') }}"
+immich_db_admin_user: "{{ lookup('vars', 'postgres_' ~ immich_db_instance ~ '_user') }}"
+immich_db_admin_password: "{{ lookup('vars', 'postgres_' ~ immich_db_instance ~ '_password') }}"
+immich_db_admin_db: "{{ lookup('vars', 'postgres_' ~ immich_db_instance ~ '_db') }}"         # the instance's maintenance DB (CONNECT revoked from the app role)
+immich_db_volume: "{{ lookup('vars', 'postgres_' ~ immich_db_instance ~ '_volume') }}"
+nextcloud_db_host: "{{ lookup('vars', 'postgres_' ~ nextcloud_db_instance ~ '_container') }}"
+nextcloud_db_admin_user: "{{ lookup('vars', 'postgres_' ~ nextcloud_db_instance ~ '_user') }}"
+nextcloud_db_admin_password: "{{ lookup('vars', 'postgres_' ~ nextcloud_db_instance ~ '_password') }}"
+nextcloud_db_volume: "{{ lookup('vars', 'postgres_' ~ nextcloud_db_instance ~ '_volume') }}"
 
 # === PITR (Point-in-Time Recovery) via WAL archiving =========================
 # Continuous WAL archiving + periodic base backups let you restore the WHOLE
@@ -74,3 +117,6 @@ postgres_pitr_instances:
   - { name: postgres,          container: postgres,           user: "{{ postgres_user }}",          host_archive: "{{ pg_archive_root }}/postgres",          legacy_archive: /opt/postgres/archive }
   - { name: authentik,         container: authentik-postgres, user: authentik,                      host_archive: "{{ pg_archive_root }}/authentik",         legacy_archive: /opt/authentik/pg-archive }
   - { name: postgres-business, container: postgres-business,  user: "{{ postgres_business_user }}",  host_archive: "{{ pg_archive_root }}/postgres-business", legacy_archive: /opt/postgres-business/archive }
+  # the per-app instances (the split) — PITR picks them up once their container runs
+  - { name: postgres-immich,    container: postgres-immich,    user: "{{ postgres_immich_user }}",    host_archive: "{{ pg_archive_root }}/postgres-immich" }
+  - { name: postgres-nextcloud, container: postgres-nextcloud, user: "{{ postgres_nextcloud_user }}", host_archive: "{{ pg_archive_root }}/postgres-nextcloud" }

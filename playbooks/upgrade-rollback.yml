@@ -9,12 +9,15 @@
 #   (or the "roll back" link on the on-host upgrade page)
 #
 # Per kind of service:
-#   immich / nextcloud / postgres_business — they share the postgres-business instance, so it
-#     is rolled back AS A WHOLE: its data volume goes back to the snapshot taken at the
-#     upgrade's anchor (tasks/db_snapshot_rollback.yml; PITR to the anchor only for a record
-#     from before snapshots of that volume existed). BOTH apps lose their database changes
-#     since then. Their data volumes go back to the snapshots taken at that moment
-#     (tasks/rollback_prepare.yml), so files and database match again.
+#   immich / nextcloud / postgres_business / postgres_immich / postgres_nextcloud — the
+#     postgres instance behind the service (the record's `pitr`: the app's own instance after
+#     the split, or the shared postgres-business before it) is rolled back AS A WHOLE: its data
+#     volume goes back to the snapshot taken at the upgrade's anchor
+#     (tasks/db_snapshot_rollback.yml; PITR to the anchor only for a record from before
+#     snapshots of that volume existed). EVERY app on that instance loses its database changes
+#     since then — on a per-app instance that is just the one app. The data volumes of the apps
+#     on it go back to the snapshots taken at that moment (tasks/rollback_prepare.yml), so files
+#     and database match again.
 #     Immich originals live on the Storage Box (no snapshots there): the ones uploaded since
 #     are imported again afterwards (they get new database rows — albums / favourites /
 #     faces set since then are lost, the photos are not). Every OTHER service on that
@@ -46,7 +49,6 @@
     upgrade_settle_seconds: 20
     rollback_finish_only: false
     _rb_do: "{{ not (rollback_finish_only | bool) }}"
-    _biz: postgres-business
     _occ: ["docker", "exec", "-u", "www-data", "nextcloud", "php", "occ"]
     _rbdir: /var/lib/app-upgrade/rollback
   tasks:
@@ -92,13 +94,25 @@
           No rollback available for {{ rollback_service }}{{ (' (the window ended ' ~ ('%Y-%m-%d %H:%M UTC' | strftime(_rb.expires | int)) ~ ')') if _rb | length > 0 else '' }}.
 
     # Services on the same postgres instance upgraded AFTER this one go back with it.
+    # _kind db = one of the business instances (postgres-*): its volume (postgres_<key>_volume)
+    # and the apps the config puts on it (immich_db_host / nextcloud_db_host) go back together.
     - name: Everything that goes back
       ansible.builtin.set_fact:
         _joint: >-
           {{ ([_rb] + (_rb_all | rejectattr('service', 'equalto', _rb.service)
                               | selectattr('pitr', 'equalto', _rb.pitr) | rejectattr('pitr', 'equalto', '')
                               | selectattr('created', 'ge', _rb.created) | list)) }}
-        _kind: "{{ 'business' if _rb.pitr == 'postgres-business' else ('authentik' if _rb.service == 'authentik' else 'stack') }}"
+        _kind: "{{ 'db' if (_rb.pitr | default('')) is match('^postgres-') else ('authentik' if _rb.service == 'authentik' else 'stack') }}"
+
+    - name: The database instance, its volume and its apps
+      ansible.builtin.set_fact:
+        _biz: "{{ _rb.pitr }}"
+        _inst_key: "{{ _rb.pitr | regex_replace('^postgres-', '') }}"
+        _db_volume: "{{ lookup('vars', 'postgres_' ~ (_rb.pitr | regex_replace('^postgres-', '')) ~ '_volume') }}"
+        _db_apps: >-
+          {{ (['immich'] if (immich_db_host | default('postgres-business')) == _rb.pitr else [])
+             + (['nextcloud'] if (nextcloud_db_host | default('postgres-business')) == _rb.pitr else []) }}
+      when: _kind == 'db'
 
     - name: Plan
       ansible.builtin.debug:
@@ -128,48 +142,60 @@
       register: _rb_pull
       changed_when: false
 
-    # ---- 2a. immich / nextcloud / postgres_business: the shared instance as a whole ----------
-    - name: Shared database instance
-      when: _kind == 'business' and (_rb_do | bool)
+    # ---- 2a. the business apps / their database images: the instance as a whole --------------
+    - name: Database instance
+      when: _kind == 'db' and (_rb_do | bool)
       vars:
         _set: "{{ _joint | map(attribute='service') | list }}"
       block:
         - name: Freeze nextcloud (maintenance) — best effort
           ansible.builtin.shell: "{{ _occ | join(' ') }} maintenance:mode --on || true"
           changed_when: true
+          when: "'nextcloud' in _db_apps"
 
         - name: Stop the apps on the instance
-          ansible.builtin.shell: "docker stop immich-server immich-machine-learning nextcloud nextcloud-cron 2>/dev/null || true"
+          ansible.builtin.shell: >-
+            docker stop
+            {{ 'immich-server immich-machine-learning' if 'immich' in _db_apps else '' }}
+            {{ 'nextcloud nextcloud-cron' if 'nextcloud' in _db_apps else '' }}
+            2>/dev/null || true
           changed_when: true
+          when: _db_apps | length > 0
+
+        # The variable the stack's compose reads, set as a fact (outranks group_vars) — the
+        # private config follows at the end (step 3).
+        - name: The previous database image (it was upgraded after the anchor)
+          ansible.builtin.set_fact:
+            "postgres_{{ _inst_key }}_image": "{{ (_joint | selectattr('service', 'equalto', 'postgres_' ~ _inst_key) | first).from }}"
+          when: "('postgres_' ~ _inst_key) in _set"
 
         - name: The previous database image first (it was upgraded after the anchor)
           ansible.builtin.include_role:
             name: compose_stack
           vars:
-            stack: postgres-business
-            postgres_business_image: "{{ (_joint | selectattr('service', 'equalto', 'postgres_business') | first).from }}"
-          when: "'postgres_business' in _set"
+            stack: "{{ _biz }}"
+          when: "('postgres_' ~ _inst_key) in _set"
 
         - name: The database volume back to the anchor snapshot
           ansible.builtin.include_tasks: tasks/db_snapshot_rollback.yml
           vars:
-            dsr_instance: postgres-business
-            dsr_config: business_db
-            dsr_number: "{{ _rb.snapshots.business_db }}"
-          when: _rb.snapshots.business_db is defined
+            dsr_instance: "{{ _biz }}"
+            dsr_config: "{{ _db_volume }}"
+            dsr_number: "{{ _rb.snapshots[_db_volume] }}"
+          when: _db_volume in _rb.snapshots
 
         # A record from before the database volume was snapshotted at the anchor: PITR.
         - name: Point-in-time recovery of the instance to the anchor (no snapshot in the record)
           ansible.builtin.include_tasks: tasks/pitr_restore.yml
           vars:
-            pitr_instance: postgres-business
+            pitr_instance: "{{ _biz }}"
             pitr_target_time: "{{ _rb.anchor }}"
             pitr_keep_old: false
-          when: _rb.snapshots.business_db is not defined
+          when: _db_volume not in _rb.snapshots
 
         - name: The data volumes back to the anchor
           ansible.builtin.include_tasks: tasks/volume_snapshot_rollback.yml
-          loop: "{{ _rb.snapshots | dict2items | rejectattr('key', 'equalto', 'business_db') | list }}"
+          loop: "{{ _rb.snapshots | dict2items | rejectattr('key', 'equalto', _db_volume) | list }}"
           loop_control:
             loop_var: _vs
             label: "{{ _vs.key }} #{{ _vs.value }}"
@@ -190,6 +216,7 @@
           vars:
             stack: immich
             immich_version: "{{ _rb_immich_version }}"
+          when: "'immich' in _db_apps"
 
         - name: Nextcloud in the version from before (if it goes back) — else as it is
           ansible.builtin.include_role:
@@ -197,6 +224,7 @@
           vars:
             stack: nextcloud
             nextcloud_version: "{{ _rb_nextcloud_version }}"
+          when: "'nextcloud' in _db_apps"
 
         - name: Wait until nextcloud answers (installed, not upgrading)
           ansible.builtin.command:
@@ -206,11 +234,13 @@
           retries: "{{ upgrade_health_retries }}"
           delay: 5
           changed_when: false
+          when: "'nextcloud' in _db_apps"
 
         - name: Nextcloud out of maintenance
           ansible.builtin.command:
             argv: "{{ _occ + ['maintenance:mode', '--off'] }}"
           changed_when: true
+          when: "'nextcloud' in _db_apps"
 
         - name: Verify nextcloud serves HTTP on its published port (status.php)
           ansible.builtin.command:
@@ -221,11 +251,13 @@
           until: _nchttp.rc == 0 and ('"installed":true' in (_nchttp.stdout | regex_replace('\\s', '')))
           retries: 24
           delay: 5
+          when: "'nextcloud' in _db_apps"
 
         - name: Nextcloud file index matches the files (volume and database are from the same moment)
           ansible.builtin.command:
             argv: "{{ _occ + ['files:scan', '--all'] }}"
           changed_when: false
+          when: "'nextcloud' in _db_apps"
 
         - name: Wait until immich-server is healthy
           ansible.builtin.command:
@@ -235,6 +267,7 @@
           retries: "{{ upgrade_health_retries }}"
           delay: 5
           changed_when: false
+          when: "'immich' in _db_apps"
 
         # the way Caddy reaches it (the container healthcheck runs inside — see immich-upgrade.yml)
         - name: Verify immich answers on its published port
@@ -245,11 +278,13 @@
           until: _iping.status == 200
           retries: 12
           delay: 5
+          when: "'immich' in _db_apps"
 
         - name: Lift immich maintenance mode (the restored database may still have it set)
           ansible.builtin.command: docker exec immich-server immich-admin disable-maintenance-mode
           changed_when: true
           failed_when: false
+          when: "'immich' in _db_apps"
 
         # Originals uploaded since the anchor are still on the Storage Box but unknown to the
         # restored database: import them again (min age 0 — nothing is uploading right now).
@@ -258,10 +293,11 @@
           vars:
             immich_reimport_confirm: "YES"
             immich_reimport_min_age_min: 0
+          when: "'immich' in _db_apps"
 
     # Outside the block: also the check of rollback_finish_only.
     - name: Immich files and database must match now
-      when: _kind == 'business'
+      when: _kind == 'db' and ('immich' in (_db_apps | default([])))
       ansible.builtin.shell: |
         set -e
         systemctl start immich-storage-metrics.service

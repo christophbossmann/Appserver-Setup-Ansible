@@ -26,8 +26,8 @@
         - name: Immich — restore the database
           ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/pg_restore_dump.yml"
           vars:
-            prd_container: "{{ postgres_business_container | default('postgres-business') }}"
-            prd_user: "{{ postgres_business_user }}"
+            prd_container: "{{ immich_db_host | default('postgres-business') }}"
+            prd_user: "{{ immich_db_admin_user | default(postgres_business_user) }}"
             prd_db: "{{ immich_db_name }}"
             prd_dump: "{{ box_restore_work_dir }}/{{ _br_set }}/immich.dump"
 
@@ -36,7 +36,7 @@
         # the next login (see immich-restore-local.yml for the details).
         - name: Immich — clear the OIDC links (authentik was NOT restored with it)
           ansible.builtin.shell: |
-            docker exec -i {{ postgres_business_container | default('postgres-business') }} psql -U {{ postgres_business_user }} -d {{ immich_db_name }} <<'SQL'
+            docker exec -i {{ immich_db_host | default('postgres-business') }} psql -U {{ immich_db_admin_user | default(postgres_business_user) }} -d {{ immich_db_name }} <<'SQL'
             UPDATE "user" SET "oauthId"='' WHERE "oauthId" IS NOT NULL AND "oauthId" <> '';
             SQL
           args: { executable: /bin/bash }
@@ -300,9 +300,12 @@
 
     # A big restore is a new starting point: take a PITR anchor right away (when PITR is set
     # up already — on a fresh server roles/postgres_pitr takes the first one later this run).
-    - name: Fresh PITR base backup of the business instance
-      ansible.builtin.shell: "[ -x /usr/local/bin/pg-pitr-backup ] && /usr/local/bin/pg-pitr-backup postgres-business || echo 'PITR not set up yet'"
+    # One per instance the restored apps use (the shared one, or each app's own after the split).
+    - name: Fresh PITR base backup of the restored apps' database instance(s)
+      ansible.builtin.shell: "[ -x /usr/local/bin/pg-pitr-backup ] && /usr/local/bin/pg-pitr-backup {{ item }} || echo 'PITR not set up yet'"
       changed_when: true
+      loop: "{{ (([immich_db_host | default('postgres-business')] if 'immich' in _br_restore else [])
+                 + ([nextcloud_db_host | default('postgres-business')] if 'nextcloud' in _br_restore else [])) | unique }}"
       when: ('immich' in _br_restore) or ('nextcloud' in _br_restore)
 
     # ---- backups: a new start, the old ones kept -----------------------------------------

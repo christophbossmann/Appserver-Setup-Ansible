@@ -28,7 +28,9 @@ local_upgrade_services:
   - immich
   - nextcloud
   - authentik
-  - postgres_business      # database image of immich + nextcloud (same Postgres major only)
+  - postgres_business      # database image of the shared immich + nextcloud instance (same Postgres major only)
+  - postgres_immich        # database image of Immich's own instance (the split)
+  - postgres_nextcloud     # database image of Nextcloud's own instance (the split)
   - grafana
   - prometheus
   - node_exporter
@@ -63,7 +65,9 @@ local_upgrade_origin: "https://{{ (svc_edge_host | default({})).get('upgrade', '
 # Snapshot page: containers to stop for a ROLLBACK of a volume IN ADDITION to those that bind
 # it (found automatically) — the applications of a database volume (snapper config -> list).
 local_upgrade_snapshot_stop:
-  business_db: [nextcloud-cron, nextcloud, immich-server]
+  business_db: [nextcloud-cron, nextcloud, immich-server, immich-machine-learning]
+  immich_db: [immich-server, immich-machine-learning]
+  nextcloud_db: [nextcloud-cron, nextcloud]
 
 # Snapshot page: shell commands to run after a ROLLBACK of a volume (snapper config name ->
 # list), once its containers are started again. Failures are reported, not fatal.

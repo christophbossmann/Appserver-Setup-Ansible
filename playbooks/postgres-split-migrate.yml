@@ -1,0 +1,321 @@
+---
+# Move ONE business app's database from the instance it is on (the shared postgres-business)
+# to the app's own instance (postgres-immich / postgres-nextcloud) — step 1 of the split
+# (group_vars/all/postgres.yml). One app per run, a short maintenance window for that app only;
+# the other app and the old instance are not touched.
+#
+#   ansible-playbook playbooks/postgres-split-migrate.yml --limit <host> \
+#     -e migrate_app=nextcloud -e migrate_confirm=YES \
+#     [-e migrate_force=true]    # the database ALREADY exists on the target (a broken-off earlier
+#                                # run): drop it there first, then migrate again
+#
+# Before this run: the target instance is up (postgres_<app>_enabled: true + a server-all run,
+# which also sets up its PITR archive and exporter). The app's switch (<app>_db_instance) still
+# says the old instance — this playbook flips it, in the config AND on the host, only after the
+# data has arrived and the app runs on it. Never flip it by hand first: the app would start on
+# an empty database.
+#
+# Order of events:
+#   1. preconditions — both instances run, the database does NOT exist on the target yet
+#   2. the app is frozen and stopped (nextcloud: maintenance mode + containers; immich: server + ML)
+#      — from here a failure puts the app back on the OLD instance (rescue), nothing is lost
+#   3. pg_dump (custom format) from the old instance, verified with pg_restore -l
+#   4. on the target: the app role + the database (owned by it) + the extensions, exactly what the
+#      stack's db-init does on a fresh install; then pg_restore (tasks/pg_restore_dump.yml)
+#   5. the app's stack is redeployed pointing at the target (the switch as a fact outranks the
+#      config), caches that held locks of the old connection are flushed, the app verified
+#      (row count equal to the source, API / occ answer)
+#   6. the switch is persisted to the private config, a fresh PITR base backup of the target is
+#      taken, the dump file removed
+# The database on the OLD instance is left in place as the fallback: once both apps have moved
+# and run stably, postgres_business_enabled: false retires that instance (step 2); drop the old
+# databases / the business_db subvolume by hand after that.
+# Controller preflight: fail fast if the SSH key needs a passphrase but isn't in an agent.
+- import_playbook: preflight-ssh-agent.yml
+
+- name: Move an app's database to its own Postgres instance (the split)
+  hosts: all
+  become: true
+  vars:
+    migrate_confirm: ""
+    migrate_app: ""                 # immich | nextcloud
+    migrate_force: false            # drop an existing database on the target first
+    _occ: ["docker", "exec", "-u", "www-data", "nextcloud", "php", "occ"]
+    _dump: "{{ backup_dump_dir | default('/opt/backups') }}/split-{{ migrate_app }}.dump"
+  tasks:
+    - name: Safety guard
+      ansible.builtin.assert:
+        that:
+          - migrate_confirm | default('') == 'YES'
+          - migrate_app in ['immich', 'nextcloud']
+          - not ansible_check_mode
+        fail_msg: "Need -e migrate_app=<immich|nextcloud> -e migrate_confirm=YES (not in check mode)."
+
+    # The source is the instance the app is on NOW (its switch), the target the app's own one.
+    - name: Resolve source and target
+      ansible.builtin.set_fact:
+        _app: "{{ migrate_app }}"
+        _src_key: "{{ lookup('vars', migrate_app ~ '_db_instance') }}"
+        _tgt_key: "{{ migrate_app }}"
+        _db: "{{ lookup('vars', migrate_app ~ '_db_name') }}"
+        _db_user: "{{ lookup('vars', migrate_app ~ '_db_user') }}"
+
+    - name: The app must not be on its own instance already
+      ansible.builtin.assert:
+        that: _src_key != _tgt_key
+        fail_msg: "{{ _app }} already uses its own instance ({{ _app }}_db_instance: {{ _src_key }}) — nothing to migrate."
+
+    - name: Resolve the instances
+      ansible.builtin.set_fact:
+        _src: "{{ lookup('vars', 'postgres_' ~ _src_key ~ '_container') }}"
+        _src_user: "{{ lookup('vars', 'postgres_' ~ _src_key ~ '_user') }}"
+        _tgt: "{{ lookup('vars', 'postgres_' ~ _tgt_key ~ '_container') }}"
+        _tgt_user: "{{ lookup('vars', 'postgres_' ~ _tgt_key ~ '_user') }}"
+        _tgt_db: "{{ lookup('vars', 'postgres_' ~ _tgt_key ~ '_db') }}"
+        _count_sql: "{{ 'select count(*) from asset' if migrate_app == 'immich' else 'select count(*) from oc_filecache' }}"
+        _touched: false
+
+    - name: Both instances must run here
+      ansible.builtin.command: "docker inspect -f {{ '{{.State.Running}}' }} {{ item }}"
+      register: _run
+      changed_when: false
+      failed_when: (_run.stdout | trim) != 'true'
+      loop: ["{{ _src }}", "{{ _tgt }}"]
+
+    - name: The target accepts connections
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ _tgt }}", pg_isready, -U, "{{ _tgt_user }}"]
+      changed_when: false
+
+    - name: Does the database exist on the target already?
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ _tgt }}", psql, -U, "{{ _tgt_user }}", -XAtc,
+               "select 1 from pg_database where datname = '{{ _db }}'"]
+      register: _tgt_has
+      changed_when: false
+
+    - name: Refuse to overwrite a database on the target (a broken-off run? -e migrate_force=true drops it first)
+      ansible.builtin.assert:
+        that: (_tgt_has.stdout | trim) != '1' or (migrate_force | bool)
+        fail_msg: >-
+          {{ _tgt }} already has a database {{ _db }}. If an earlier run broke off, re-run with
+          -e migrate_force=true (it is DROPPED there and migrated again); if the migration already
+          went through, flip {{ _app }}_db_instance to {{ _tgt_key }} in the private config instead.
+
+    - name: Drop the database on the target (migrate_force)
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ _tgt }}", psql, -U, "{{ _tgt_user }}", -v, ON_ERROR_STOP=1, -c,
+               "DROP DATABASE \"{{ _db }}\" WITH (FORCE)"]
+      changed_when: true
+      when: (_tgt_has.stdout | trim) == '1'
+
+    - name: Count the rows on the source (compared on the target)
+      ansible.builtin.command:
+        argv: [docker, exec, "{{ _src }}", psql, -U, "{{ _src_user }}", -d, "{{ _db }}", -XAtc, "{{ _count_sql }}"]
+      register: _count_src
+      changed_when: false
+
+    - name: Plan
+      ansible.builtin.debug:
+        msg: >-
+          {{ _app }}: database {{ _db }} from {{ _src }} to {{ _tgt }} ({{ _count_src.stdout | trim }} rows
+          in the reference table). {{ _app }} is stopped for the copy; on failure it goes back on {{ _src }}.
+
+    # ---- the migration: from the stop on, a failure puts the app back on the old instance -----
+    - name: Migrate
+      block:
+        - name: Nextcloud into maintenance mode
+          ansible.builtin.command:
+            argv: "{{ _occ + ['maintenance:mode', '--on'] }}"
+          changed_when: true
+          when: _app == 'nextcloud'
+
+        - name: Stop the app (releases its connections; the copy is consistent)
+          ansible.builtin.shell: >-
+            docker stop {{ 'nextcloud nextcloud-cron' if _app == 'nextcloud' else 'immich-server immich-machine-learning' }}
+          changed_when: true
+
+        - name: From here on a failure puts the app back on {{ _src }}
+          ansible.builtin.set_fact:
+            _touched: true
+
+        - name: Dump the database on the source
+          ansible.builtin.shell: |
+            set -euo pipefail
+            mkdir -p "$(dirname '{{ _dump }}')"
+            docker exec {{ _src }} pg_dump -U {{ _src_user }} -Fc {{ _db }} > '{{ _dump }}'
+            # a dump that pg_restore cannot list is not a dump
+            docker exec -i {{ _src }} pg_restore -l < '{{ _dump }}' > /dev/null
+            du -h '{{ _dump }}' | cut -f1
+          args: { executable: /bin/bash }
+          register: _dumped
+          changed_when: true
+
+        # The app role + its database, as the stack's db-init does on a fresh install; the
+        # password from the vault (no_log). Extensions (immich) pre-created as superuser.
+        - name: Create the app role and the database on the target
+          ansible.builtin.shell: |
+            set -euo pipefail
+            P() { docker exec {{ _tgt }} psql -U {{ _tgt_user }} -v ON_ERROR_STOP=1 -XAt "$@"; }
+            P -c "select 1 from pg_roles where rolname = '{{ _db_user }}'" | grep -q 1 \
+              || P -c "CREATE ROLE {{ _db_user }} LOGIN"
+            docker exec -e APP_PW='{{ lookup('vars', _app ~ '_db_password') }}' {{ _tgt }} \
+              sh -c 'psql -U {{ _tgt_user }} -v ON_ERROR_STOP=1 -XAtc "ALTER ROLE {{ _db_user }} WITH LOGIN PASSWORD '"'"'$APP_PW'"'"'"'
+            docker exec {{ _tgt }} createdb -U {{ _tgt_user }} -O {{ _db_user }} {{ _db }}
+            {% if _app == 'immich' %}
+            for ext in 'vchord CASCADE' unaccent cube earthdistance pg_trgm; do
+              P -d {{ _db }} -c "CREATE EXTENSION IF NOT EXISTS $ext"
+            done
+            {% endif %}
+            P -c "REVOKE CONNECT ON DATABASE {{ _tgt_db }} FROM PUBLIC"
+            echo "role + database ready"
+          args: { executable: /bin/bash }
+          no_log: true
+          changed_when: true
+
+        - name: Restore the dump on the target
+          ansible.builtin.include_tasks: tasks/pg_restore_dump.yml
+          vars:
+            prd_container: "{{ _tgt }}"
+            prd_user: "{{ _tgt_user }}"
+            prd_db: "{{ _db }}"
+            prd_dump: "{{ _dump }}"
+
+        - name: Count the rows on the target
+          ansible.builtin.command:
+            argv: [docker, exec, "{{ _tgt }}", psql, -U, "{{ _tgt_user }}", -d, "{{ _db }}", -XAtc, "{{ _count_sql }}"]
+          register: _count_tgt
+          changed_when: false
+          failed_when: (_count_tgt.stdout | trim) != (_count_src.stdout | trim)
+
+        # The switch as a fact (outranks group_vars): the stack's compose now renders the target
+        # as DB host; immich_db_host & co. follow it. Persisted to the config only when verified.
+        - name: Point the app at its own instance
+          ansible.builtin.set_fact:
+            "{{ _app }}_db_instance": "{{ _tgt_key }}"
+
+        - name: Flush the app's redis (file locks / caches of the old connection)
+          ansible.builtin.shell: "docker exec {{ _app }}-redis sh -c 'valkey-cli FLUSHALL || redis-cli FLUSHALL' >/dev/null 2>&1 || true"
+          changed_when: true
+
+        - name: Redeploy the app on the target instance
+          ansible.builtin.include_role:
+            name: compose_stack
+          vars:
+            stack: "{{ _app }}"
+            compose_stack_pull: false
+
+        - name: Nextcloud out of maintenance mode
+          ansible.builtin.command:
+            argv: "{{ _occ + ['maintenance:mode', '--off'] }}"
+          changed_when: true
+          when: _app == 'nextcloud'
+
+        - name: Verify nextcloud (installed, no DB upgrade pending, users listed)
+          ansible.builtin.command:
+            argv: "{{ _occ + ['status', '--output=json'] }}"
+          register: _ncs
+          until: >-
+            _ncs.rc == 0 and (_ncs.stdout | from_json).installed | default(false)
+            and not ((_ncs.stdout | from_json).needsDbUpgrade | default(true))
+            and not ((_ncs.stdout | from_json).maintenance | default(true))
+          retries: 24
+          delay: 5
+          changed_when: false
+          when: _app == 'nextcloud'
+
+        - name: Verify nextcloud reads its database
+          ansible.builtin.command:
+            argv: "{{ _occ + ['user:list'] }}"
+          register: _ncusers
+          changed_when: false
+          failed_when: _ncusers.rc != 0 or (_ncusers.stdout_lines | length) == 0
+          when: _app == 'nextcloud'
+
+        - name: Verify immich is healthy on the new instance
+          ansible.builtin.command:
+            argv: [docker, inspect, immich-server, -f, "{{ '{{.State.Health.Status}}' }}"]
+          register: _ih
+          until: (_ih.stdout | trim) == 'healthy'
+          retries: 60
+          delay: 5
+          changed_when: false
+          when: _app == 'immich'
+
+        - name: Verify immich answers on its published port and talks to the target
+          ansible.builtin.shell: |
+            set -euo pipefail
+            curl -sf -m 5 -o /dev/null http://127.0.0.1:{{ immich_port }}/api/server/ping
+            docker inspect immich-server -f '{{ '{{range .Config.Env}}{{println .}}{{end}}' }}' | grep -qx 'DB_HOSTNAME={{ _tgt }}'
+            echo ok
+          args: { executable: /bin/bash }
+          changed_when: false
+          when: _app == 'immich'
+
+        - name: Persist the switch to the private config
+          ansible.builtin.lineinfile:
+            path: "{{ inventory_dir }}/group_vars/all/postgres.yml"
+            regexp: '^{{ _app }}_db_instance:'
+            line: '{{ _app }}_db_instance: {{ _tgt_key }}'
+          delegate_to: localhost
+          become: false
+
+        # The target is a new history: anchor it right away (PITR was set up for it by the
+        # server-all run that deployed the instance; the script knows it from then on).
+        - name: Fresh PITR base backup of the target instance
+          ansible.builtin.shell: "[ -x /usr/local/bin/pg-pitr-backup ] && /usr/local/bin/pg-pitr-backup {{ _tgt }} || echo 'PITR not set up for it yet'"
+          changed_when: true
+          failed_when: false
+
+        - name: Remove the dump file
+          ansible.builtin.file:
+            path: "{{ _dump }}"
+            state: absent
+
+        - name: Migrated
+          ansible.builtin.debug:
+            msg: >-
+              {{ _app }} now runs on {{ _tgt }} ({{ _count_tgt.stdout | trim }} rows verified; dump was
+              {{ _dumped.stdout_lines[-1] }}). {{ _app }}_db_instance: {{ _tgt_key }} is persisted in the
+              private config (commit it). The database on {{ _src }} stays as the fallback — once both
+              apps have moved and run stably: postgres_business_enabled: false + a server-all run retires
+              {{ _src }} (step 2); drop the old database before that if you like:
+              docker exec {{ _src }} dropdb -U {{ _src_user }} {{ _db }}.
+              NEXT: re-run server-all with --tags backup,monitoring,local_upgrade — the backup scripts,
+              the storage collector and the upgrade portal render the DB host at deploy time and still
+              point at {{ _src }} until then (tonight's dumps would otherwise read the frozen old copy).
+
+      rescue:
+        - name: Migration FAILED before the app was stopped — nothing changed
+          ansible.builtin.fail:
+            msg: "The migration of {{ _app }} failed before anything changed (see above). {{ _app }} keeps running on {{ _src }}."
+          when: not (_touched | bool)
+
+        - name: Migration FAILED — the app goes back on {{ _src }}
+          ansible.builtin.debug:
+            msg: "Putting {{ _app }} back on {{ _src }} (its database there is untouched). The database on {{ _tgt }} is left for inspection."
+
+        - name: The switch back to the source
+          ansible.builtin.set_fact:
+            "{{ _app }}_db_instance": "{{ _src_key }}"
+
+        - name: Redeploy the app on the old instance
+          ansible.builtin.include_role:
+            name: compose_stack
+          vars:
+            stack: "{{ _app }}"
+            compose_stack_pull: false
+
+        - name: Nextcloud out of maintenance mode
+          ansible.builtin.command:
+            argv: "{{ _occ + ['maintenance:mode', '--off'] }}"
+          changed_when: true
+          failed_when: false
+          when: _app == 'nextcloud'
+
+        - name: Fail the play so the outcome is unmistakable
+          ansible.builtin.fail:
+            msg: >-
+              The migration of {{ _app }} to {{ _tgt }} FAILED; {{ _app }} runs on {{ _src }} again, the
+              config is unchanged. The database on {{ _tgt }} (if created) is left for inspection — the next
+              run needs -e migrate_force=true to replace it. The dump file (if any): {{ _dump }}.

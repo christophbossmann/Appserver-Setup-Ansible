@@ -70,6 +70,8 @@ put vault_pgadmin_password              "$(gen_pw 15)"
 # --- Database passwords (random, url-safe hex) ---
 put vault_postgres_password             "$(gen_hex 24)"
 put vault_postgres_business_password    "$(gen_hex 24)"
+put vault_postgres_immich_password      "$(gen_hex 24)"
+put vault_postgres_nextcloud_password   "$(gen_hex 24)"
 put vault_authentik_postgres_password   "$(gen_hex 24)"
 put vault_immich_db_password            "$(gen_hex 24)"
 put vault_nextcloud_db_password         "$(gen_hex 24)"

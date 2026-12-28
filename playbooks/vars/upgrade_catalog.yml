@@ -50,22 +50,26 @@ upgrade_catalog:
     kind: snapshots
 
   # --- database-backed: dedicated playbooks with PITR anchor + automatic rollback ---------
+  # pitr / snapshots follow the instance the app is on (group_vars/all/postgres.yml:
+  # immich_db_instance / nextcloud_db_instance): its database volume + the app's files; while
+  # both apps still share postgres-business, the OTHER app's files too (the instance is rolled
+  # back as a whole, so its files must go back with it).
   immich:
     playbook: immich-upgrade.yml
     arg: immich_upgrade_version
     images: [ghcr.io/immich-app/immich-server, ghcr.io/immich-app/immich-machine-learning]
     var: immich_version
     file: immich.yml
-    pitr: postgres-business
-    snapshots: [business_db, immich_data, nextcloud_data]   # the shared instance + both apps' files: rolled back as a whole
+    pitr: "{{ immich_db_host | default('postgres-business') }}"
+    snapshots: "{{ [immich_db_volume | default('business_db'), 'immich_data'] + (['nextcloud_data'] if (immich_db_host | default('postgres-business')) == (nextcloud_db_host | default('postgres-business')) else []) }}"
   nextcloud:
     playbook: nextcloud-upgrade.yml
     arg: nextcloud_upgrade_version
     images: [nextcloud]
     var: nextcloud_version
     file: nextcloud.yml
-    pitr: postgres-business
-    snapshots: [business_db, immich_data, nextcloud_data]   # the shared instance + both apps' files: rolled back as a whole
+    pitr: "{{ nextcloud_db_host | default('postgres-business') }}"
+    snapshots: "{{ [nextcloud_db_volume | default('business_db'), 'nextcloud_data'] + (['immich_data'] if (immich_db_host | default('postgres-business')) == (nextcloud_db_host | default('postgres-business')) else []) }}"
   authentik:
     playbook: authentik-upgrade.yml
     arg: authentik_upgrade_version
@@ -74,17 +78,39 @@ upgrade_catalog:
     file: authentik.yml
     pitr: authentik
     snapshots: [authentik]                     # database, media and certs on one volume: rolled back as a whole
-  # The shared database IMAGE of immich + nextcloud (Postgres minor release, OS packages,
-  # VectorChord/pgvector). Same Postgres major only — 16 -> 17 needs a dump/restore.
+  # The database IMAGES of the business apps (Postgres minor release, OS packages,
+  # VectorChord/pgvector where present). Same Postgres major only — 16 -> 17 needs a
+  # dump/restore. One playbook for all three (it tells the instance from the arg); the
+  # snapshots are the instance's volume + the files of the apps on it.
   postgres_business:
-    playbook: postgres-business-upgrade.yml
+    playbook: postgres-instance-upgrade.yml
     arg: postgres_business_upgrade_version
     images: [ghcr.io/immich-app/postgres]
     var: postgres_business_image
     value: "ghcr.io/immich-app/postgres:{v}"
     file: postgres.yml
     pitr: postgres-business
-    snapshots: [business_db, immich_data, nextcloud_data]   # the shared instance + both apps' files: rolled back as a whole
+    snapshots: "{{ ['business_db'] + (['immich_data'] if (immich_db_host | default('postgres-business')) == 'postgres-business' else []) + (['nextcloud_data'] if (nextcloud_db_host | default('postgres-business')) == 'postgres-business' else []) }}"
+    targets: [same-major]
+  postgres_immich:
+    playbook: postgres-instance-upgrade.yml
+    arg: postgres_immich_upgrade_version
+    images: [ghcr.io/immich-app/postgres]
+    var: postgres_immich_image
+    value: "ghcr.io/immich-app/postgres:{v}"
+    file: postgres.yml
+    pitr: postgres-immich
+    snapshots: [immich_db, immich_data]
+    targets: [same-major]
+  postgres_nextcloud:
+    playbook: postgres-instance-upgrade.yml
+    arg: postgres_nextcloud_upgrade_version
+    images: [postgres]
+    var: postgres_nextcloud_image
+    value: "postgres:{v}"
+    file: postgres.yml
+    pitr: postgres-nextcloud
+    snapshots: [nextcloud_db, nextcloud_data]
     targets: [same-major]
 
   # --- no database of their own: the generic playbook (new image -> verify -> old image) ---

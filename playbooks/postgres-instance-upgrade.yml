@@ -1,79 +1,122 @@
 ---
-# Upgrade of the business Postgres IMAGE (shared by immich + nextcloud) within the SAME
-# Postgres major version, with automatic rollback on failure.
+# Upgrade of a business Postgres IMAGE within the SAME Postgres major version, with automatic
+# rollback on failure. One playbook for the three business instances — the shared
+# postgres-business and the per-app postgres-immich / postgres-nextcloud (the split, see
+# group_vars/all/postgres.yml):
 #
-#   ansible-playbook playbooks/postgres-business-upgrade.yml --limit <host> \
-#     -e postgres_business_upgrade_version=16-vectorchord1.1.1 \
+#   ansible-playbook playbooks/postgres-instance-upgrade.yml --limit <host> \
+#     -e postgres_immich_upgrade_version=16-vectorchord1.1.1 \      # or postgres_business_… / postgres_nextcloud_…
 #     -e upgrade_confirm=YES \
 #     [-e force_rollback=true]      # DRILL: upgrade, then roll back on purpose
 #     [-e upgrade_no_rollback=true] # DEBUG: on failure leave everything as it is (apps stay in
 #                                   # maintenance mode); the way back is recorded for 72 h —
-#                                   # upgrade-rollback.yml -e rollback_service=postgres_business, or the portal
+#                                   # upgrade-rollback.yml -e rollback_service=postgres_<instance>, or the portal
 #
-# What a new image tag of ghcr.io/immich-app/postgres brings: a newer Postgres MINOR release
-# + OS packages (that is where the fixed CVEs are) and newer VectorChord / pgvector
-# libraries. Swapping the image alone leaves the extensions INSIDE the databases at their
-# old version — so after the swap this runs, per database, ALTER EXTENSION ... UPDATE for
-# vector + vchord and rebuilds every VectorChord index (immich: clip_index, face_index), as
-# the Immich docs ask for. Check that the VectorChord version is in the range the running
-# Immich supports (docs: administration/postgres-standalone) before picking a tag.
+# The instance follows from WHICH *_upgrade_version is given (the catalog's `arg` per service,
+# so the portal needs nothing else); -e pg_instance=business|immich|nextcloud names it explicitly.
+# The apps on the instance follow from the config (immich_db_host / nextcloud_db_host): only
+# those are frozen, verified and restarted — on a per-app instance the other app is untouched.
+#
+# What a new image tag brings: a newer Postgres MINOR release + OS packages (that is where the
+# fixed CVEs are) and, for the VectorChord image, newer VectorChord / pgvector libraries.
+# Swapping the image alone leaves the extensions INSIDE the databases at their old version —
+# so after the swap this runs, per database that has them, ALTER EXTENSION ... UPDATE for
+# vector + vchord and rebuilds every VectorChord index (immich: clip_index, face_index), as the
+# Immich docs ask for. Check that the VectorChord version is in the range the running Immich
+# supports (docs: administration/postgres-standalone) before picking a tag. A plain Postgres
+# instance (nextcloud) has none of that: only the collation check applies.
 #
 # NOT for a Postgres MAJOR change (16 -> 17): the data dir format differs, that needs a
 # dump/restore or pg_upgrade — refused here.
 #
-# The new image is PULLED first (a registry failure changes nothing). Then both apps are
-# write-frozen for the whole window (immich maintenance mode, nextcloud maintenance mode);
-# they lose their DB connections for the restart and reconnect. The anchor: a restore point, a
-# WAL switch, a CHECKPOINT, btrfs snapshots of the database volume business_db and both apps'
-# data. From the moment the new image starts (_upgrade_touched), ANY failure rolls back: the
-# old image is started again and the database volume goes back to its anchor snapshot
-# (tasks/db_snapshot_rollback.yml), which also takes the extensions back to their old version.
-# Maintenance mode is lifted only when the database is reachable and no rollback failed.
+# The new image is PULLED first (a registry failure changes nothing). Then the apps on the
+# instance are write-frozen for the whole window (immich maintenance mode, nextcloud maintenance
+# mode); they lose their DB connections for the restart and reconnect. The anchor: a restore
+# point, a WAL switch, a CHECKPOINT, btrfs snapshots of the instance's database volume and the
+# data of the apps on it (catalog `snapshots:`). From the moment the new image starts
+# (_upgrade_touched), ANY failure rolls back: the old image is started again and the database
+# volume goes back to its anchor snapshot (tasks/db_snapshot_rollback.yml), which also takes the
+# extensions back to their old version. Maintenance mode is lifted only when the database is
+# reachable and no rollback failed.
 # Controller preflight: fail fast if the SSH key needs a passphrase but isn't in an agent.
 - import_playbook: preflight-ssh-agent.yml
   when: not (upgrade_local_run | default(false) | bool)
 
-- name: Business Postgres image upgrade (snapshot auto-rollback)
+- name: Postgres instance image upgrade (snapshot auto-rollback)
   hosts: all
   become: true
   vars:
     upgrade_confirm: ""
+    pg_instance: ""                 # business | immich | nextcloud (else derived from the *_upgrade_version given)
     postgres_business_upgrade_version: ""
+    postgres_immich_upgrade_version: ""
+    postgres_nextcloud_upgrade_version: ""
     force_rollback: false           # DRILL: roll back at the end even on success
     upgrade_no_rollback: false      # DEBUG: on failure leave the failed state, record the way back
     upgrade_health_retries: 60      # health poll attempts (x5s); lower for drills
-    _biz: postgres-business
     _occ: ["docker", "exec", "-u", "www-data", "nextcloud", "php", "occ"]
     _immadm: ["docker", "exec", "immich-server", "immich-admin"]
-    _psql: ["docker", "exec", "postgres-business", "psql", "-U", "{{ postgres_business_user }}", "-v", "ON_ERROR_STOP=1", "-XAt"]
   tasks:
+    - name: Which instance
+      ansible.builtin.set_fact:
+        _inst_key: >-
+          {{ pg_instance if (pg_instance | length > 0) else
+             ('business' if (postgres_business_upgrade_version | length > 0) else
+             ('immich' if (postgres_immich_upgrade_version | length > 0) else
+             ('nextcloud' if (postgres_nextcloud_upgrade_version | length > 0) else ''))) }}
+
     - name: Safety guard
       ansible.builtin.assert:
         that:
           - upgrade_confirm | default('') == 'YES'
-          - (postgres_business_upgrade_version | default('')) | length > 0
-        fail_msg: "Need -e postgres_business_upgrade_version=<image tag> and -e upgrade_confirm=YES"
+          - _inst_key in ['business', 'immich', 'nextcloud']
+          - (lookup('vars', 'postgres_' ~ _inst_key ~ '_upgrade_version')) | length > 0
+        fail_msg: >-
+          Need -e postgres_<business|immich|nextcloud>_upgrade_version=<image tag> and -e upgrade_confirm=YES
+          (optionally -e pg_instance=<business|immich|nextcloud>).
 
     - name: Reconcile versions with the host
       ansible.builtin.include_tasks: tasks/adopt_host_versions.yml
 
-    - name: Resolve the old and the new image
+    # Everything about the instance, resolved once from its postgres_<key>_* variables; the
+    # apps on it from where the config points them (immich_db_host / nextcloud_db_host).
+    - name: Resolve the instance
       ansible.builtin.set_fact:
-        _old_image: "{{ postgres_business_image }}"
-        _new_image: "{{ postgres_business_image | regex_replace(':[^:/]+$', '') }}:{{ postgres_business_upgrade_version }}"
+        _service: "postgres_{{ _inst_key }}"
+        _biz: "{{ lookup('vars', 'postgres_' ~ _inst_key ~ '_container') }}"
+        _pg_user: "{{ lookup('vars', 'postgres_' ~ _inst_key ~ '_user') }}"
+        _pg_volume: "{{ lookup('vars', 'postgres_' ~ _inst_key ~ '_volume') }}"
+        _image_var: "postgres_{{ _inst_key }}_image"
+        _old_image: "{{ lookup('vars', 'postgres_' ~ _inst_key ~ '_image') }}"
+        _new_tag: "{{ lookup('vars', 'postgres_' ~ _inst_key ~ '_upgrade_version') }}"
+
+    - name: Resolve the new image and the apps on the instance
+      ansible.builtin.set_fact:
+        _new_image: "{{ _old_image | regex_replace(':[^:/]+$', '') }}:{{ _new_tag }}"
+        _apps: >-
+          {{ (['immich'] if (immich_db_host | default('postgres-business')) == _biz else [])
+             + (['nextcloud'] if (nextcloud_db_host | default('postgres-business')) == _biz else []) }}
+        _psql: ["docker", "exec", "{{ _biz }}", "psql", "-U", "{{ _pg_user }}", "-v", "ON_ERROR_STOP=1", "-XAt"]
+        _upgrade_touched: false
 
     - name: Refuse a no-op and a Postgres major change
       ansible.builtin.assert:
         that:
           - _new_image != _old_image
-          - (postgres_business_upgrade_version | regex_search('^[0-9]+')) == (_old_image | regex_replace('^.*:', '') | regex_search('^[0-9]+'))
+          - (_new_tag | regex_search('^[0-9]+')) == (_old_image | regex_replace('^.*:', '') | regex_search('^[0-9]+'))
         fail_msg: >-
           {{ _old_image }} -> {{ _new_image }}: already there, or another Postgres MAJOR version
           (the tag's leading number). A major change needs a dump/restore, not this playbook.
 
-    - name: Nothing has changed yet
-      ansible.builtin.set_fact:
-        _upgrade_touched: false
+    - name: The instance must run here
+      ansible.builtin.command: "docker inspect -f {{ '{{.State.Running}}' }} {{ _biz }}"
+      register: _running
+      changed_when: false
+      failed_when: (_running.stdout | trim) != 'true'
+
+    - name: Plan
+      ansible.builtin.debug:
+        msg: "{{ _biz }}: {{ _old_image }} -> {{ _new_image }}; apps on it: {{ _apps | join(', ') or 'none' }}; volume {{ _pg_volume }}."
 
     # ---- 1. THE NEW IMAGE FIRST — a registry failure here changes nothing ----------------
     - name: Pull the new image (before anything is frozen or changed)
@@ -85,24 +128,27 @@
       delay: 30
       changed_when: true
 
-    # ---- 2. QUIESCE BOTH APPS + ANCHOR ---------------------------------------------------
+    # ---- 2. QUIESCE THE APPS ON THE INSTANCE + ANCHOR ------------------------------------
     - name: Nextcloud into maintenance mode
       ansible.builtin.command:
         argv: "{{ _occ + ['maintenance:mode', '--on'] }}"
       changed_when: true
+      when: "'nextcloud' in _apps"
 
     - name: Immich into its native maintenance mode (write-freeze)
       ansible.builtin.command:
         argv: "{{ _immadm + ['enable-maintenance-mode'] }}"
       changed_when: true
+      when: "'immich' in _apps"
 
     - name: Count the immich assets (compared after the upgrade)
       ansible.builtin.command:
         argv: "{{ _psql + ['-d', immich_db_name, '-c', 'select count(*) from asset'] }}"
       register: _assets_before
       changed_when: false
+      when: "'immich' in _apps"
 
-    - name: Capture the anchor time (UTC, from the business instance itself)
+    - name: Capture the anchor time (UTC, from the instance itself)
       ansible.builtin.command:
         argv: "{{ _psql + ['-c', \"select to_char(now() at time zone 'utc','YYYY-MM-DD HH24:MI:SS')\"] }}"
       register: _anchor
@@ -111,7 +157,7 @@
     - name: Set the anchor facts (+00; the restore point name for the PITR fallback)
       ansible.builtin.set_fact:
         _pitr_target: "{{ _anchor.stdout | trim }}+00"
-        _pitr_restore_point: "upgrade-postgres-business-{{ _anchor.stdout | trim | regex_replace('[^0-9]', '') }}"
+        _pitr_restore_point: "upgrade-{{ _biz }}-{{ _anchor.stdout | trim | regex_replace('[^0-9]', '') }}"
 
     # A named restore point is always reachable by a recovery (a time can be missed when no
     # commit follows it). The WAL switch gets it into the archive; the CHECKPOINT keeps the
@@ -121,12 +167,12 @@
         argv: "{{ _psql + ['-c', \"select pg_create_restore_point('\" ~ _pitr_restore_point ~ \"')\", '-c', 'select pg_switch_wal()', '-c', 'checkpoint'] }}"
       changed_when: false
 
-    # The snapshots the rollback works with (database volume + both apps' data), taken at
-    # this very moment (tasks/rollback_prepare.yml -> _rb_snapshots).
+    # The snapshots the rollback works with (database volume + the data of the apps on the
+    # instance), taken at this very moment (tasks/rollback_prepare.yml -> _rb_snapshots).
     - name: Snapshot the volumes for the rollback
       ansible.builtin.include_tasks: tasks/rollback_prepare.yml
       vars:
-        rb_service: postgres_business
+        rb_service: "{{ _service }}"
 
     # ---- 3. UPGRADE (block) with automatic ROLLBACK (rescue) -----------------------------
     - name: Upgrade
@@ -135,19 +181,23 @@
           ansible.builtin.set_fact:
             _upgrade_touched: true
 
-        # The private config is NOT changed here — the new image comes in via the var
-        # override and is persisted only after every check passed (see below).
-        - name: Redeploy the business instance with the new image
+        # The private config is NOT changed here — the new image comes in via the variable
+        # the stack's compose reads (set as a fact, which outranks group_vars) and is persisted
+        # only after every check passed (see below).
+        - name: The new image for the stack
+          ansible.builtin.set_fact:
+            "{{ _image_var }}": "{{ _new_image }}"
+
+        - name: Redeploy the instance with the new image
           ansible.builtin.include_role:
             name: compose_stack
           vars:
-            stack: postgres-business
-            postgres_business_image: "{{ _new_image }}"
+            stack: "{{ _biz }}"
             compose_stack_pull: false     # pulled above
 
         - name: Wait for the instance to accept connections
           ansible.builtin.command:
-            argv: [docker, exec, "{{ _biz }}", pg_isready, -U, "{{ postgres_business_user }}"]
+            argv: [docker, exec, "{{ _biz }}", pg_isready, -U, "{{ _pg_user }}"]
           register: _ready
           until: _ready.rc == 0
           retries: "{{ upgrade_health_retries | default(60) }}"
@@ -164,10 +214,10 @@
         # Per database: bring vector + vchord to the version the new image ships, then
         # rebuild every VectorChord index (their on-disk format belongs to the library
         # version). Databases without these extensions (nextcloud) are left alone.
-        - name: Update the vector extensions and rebuild the VectorChord indexes
+        - name: Update the vector extensions and rebuild the VectorChord indexes (where present)
           ansible.builtin.shell: |
             set -euo pipefail
-            P() { docker exec {{ _biz }} psql -U {{ postgres_business_user }} -v ON_ERROR_STOP=1 -XAt "$@"; }
+            P() { docker exec {{ _biz }} psql -U {{ _pg_user }} -v ON_ERROR_STOP=1 -XAt "$@"; }
             for db in $(P -c "select datname from pg_database where not datistemplate and datallowconn"); do
               for ext in vector vchord; do
                 [ "$(P -d "$db" -c "select count(*) from pg_extension where extname = '$ext'")" = 1 ] || continue
@@ -182,6 +232,7 @@
                 echo "$db: reindexed $idx"
               done
             done
+            echo "extensions checked"
           args:
             executable: /bin/bash
           register: _extupd
@@ -193,11 +244,11 @@
         - name: Reindex everything if the collation version changed
           ansible.builtin.shell: |
             set -euo pipefail
-            P() { docker exec {{ _biz }} psql -U {{ postgres_business_user }} -v ON_ERROR_STOP=1 -XAt "$@"; }
+            P() { docker exec {{ _biz }} psql -U {{ _pg_user }} -v ON_ERROR_STOP=1 -XAt "$@"; }
             changed=$(P -c "select datname from pg_database where datallowconn
                             and datcollversion is distinct from pg_database_collation_actual_version(oid)")
             [ -n "$changed" ] || { echo "collation versions unchanged"; exit 0; }
-            docker exec {{ _biz }} reindexdb -U {{ postgres_business_user }} --all
+            docker exec {{ _biz }} reindexdb -U {{ _pg_user }} --all
             for db in $changed; do P -c "ALTER DATABASE \"$db\" REFRESH COLLATION VERSION"; done
             echo "reindexed all databases; collation version refreshed for: $changed"
           args:
@@ -208,7 +259,7 @@
         - name: Verify the extensions are at the image's version and no index is invalid
           ansible.builtin.shell: |
             set -euo pipefail
-            P() { docker exec {{ _biz }} psql -U {{ postgres_business_user }} -v ON_ERROR_STOP=1 -XAt "$@"; }
+            P() { docker exec {{ _biz }} psql -U {{ _pg_user }} -v ON_ERROR_STOP=1 -XAt "$@"; }
             for db in $(P -c "select datname from pg_database where not datistemplate and datallowconn"); do
               P -d "$db" -c "select '$db: ' || e.extname || ' is ' || e.extversion || ', image ships ' || a.default_version
                              from pg_extension e join pg_available_extensions a on a.name = e.extname
@@ -221,11 +272,13 @@
           changed_when: false
           failed_when: _extchk.rc != 0 or (_extchk.stdout | trim | length > 0)
 
+        # ---- the apps on the instance: fresh connections + verification ------------------
         # immich-server keeps a connection pool and checks the extension versions when it
         # starts: restart it so it runs against the new library from a clean start.
         - name: Restart immich-server
           ansible.builtin.command: docker restart immich-server
           changed_when: true
+          when: "'immich' in _apps"
 
         - name: Wait until immich-server is healthy
           ansible.builtin.command:
@@ -235,11 +288,12 @@
           retries: "{{ upgrade_health_retries | default(60) }}"
           delay: 5
           changed_when: false
+          when: "'immich' in _apps"
 
         - name: Verify the immich data is unchanged and a vector search works
           ansible.builtin.shell: |
             set -euo pipefail
-            P() { docker exec {{ _biz }} psql -U {{ postgres_business_user }} -v ON_ERROR_STOP=1 -XAt -d {{ immich_db_name }} "$@"; }
+            P() { docker exec {{ _biz }} psql -U {{ _pg_user }} -v ON_ERROR_STOP=1 -XAt -d {{ immich_db_name }} "$@"; }
             assets=$(P -c 'select count(*) from asset'); echo "assets $assets"
             # A nearest-neighbour query through the VectorChord index. vchordrq.probes has no
             # default for an index built with lists (immich sets it per query) — 1 is valid for
@@ -254,6 +308,7 @@
           register: _imchk
           changed_when: false
           failed_when: _imchk.rc != 0 or ('assets ' ~ (_assets_before.stdout | trim)) not in _imchk.stdout_lines
+          when: "'immich' in _apps"
 
         # the way Caddy reaches it (the container healthcheck runs inside — see immich-upgrade.yml)
         - name: Verify immich answers on its published port
@@ -264,6 +319,7 @@
           until: _iping.status == 200
           retries: 12
           delay: 5
+          when: "'immich' in _apps"
 
         - name: Verify nextcloud serves HTTP on its published port (status.php)
           ansible.builtin.command:
@@ -274,6 +330,7 @@
           until: _nchttp.rc == 0 and ('"installed":true' in (_nchttp.stdout | regex_replace('\\s', '')))
           retries: 24
           delay: 5
+          when: "'nextcloud' in _apps"
 
         - name: Verify nextcloud reads its database
           ansible.builtin.command:
@@ -281,20 +338,22 @@
           register: _ncusers
           changed_when: false
           failed_when: _ncusers.rc != 0 or (_ncusers.stdout_lines | length) == 0
+          when: "'nextcloud' in _apps"
 
         - name: Upgrade verified
           ansible.builtin.debug:
             msg: >-
-              Business Postgres upgraded {{ _old_image }} -> {{ _new_image }}.
+              {{ _biz }} upgraded {{ _old_image }} -> {{ _new_image }}.
               {{ _extupd.stdout_lines | join('; ') }}. {{ _coll.stdout | trim }}.
-              Immich healthy ({{ _imchk.stdout_lines | join(', ') }}), nextcloud reads its DB.
+              {{ ('Immich healthy (' ~ (_imchk.stdout_lines | join(', ')) ~ '). ') if 'immich' in _apps else '' }}
+              {{ 'Nextcloud reads its DB.' if 'nextcloud' in _apps else '' }}
 
         # Persist ONLY now — verified and kept (a force_rollback drill undoes the upgrade).
-        - name: Persist postgres_business_image to the private config (verified upgrade, kept)
+        - name: Persist {{ _image_var }} to the private config (verified upgrade, kept)
           ansible.builtin.lineinfile:
             path: "{{ inventory_dir }}/group_vars/all/postgres.yml"
-            regexp: '^postgres_business_image:'
-            line: 'postgres_business_image: "{{ _new_image }}"'
+            regexp: '^{{ _image_var }}:'
+            line: '{{ _image_var }}: "{{ _new_image }}"'
           delegate_to: localhost
           become: false
           when: not (force_rollback | default(false) | bool)
@@ -302,8 +361,8 @@
         - name: Record the deployed version on the host
           ansible.builtin.include_tasks: tasks/record_version.yml
           vars:
-            rec_service: postgres_business
-            rec_var: postgres_business_image
+            rec_service: "{{ _service }}"
+            rec_var: "{{ _image_var }}"
             rec_file: postgres.yml
             rec_value: "{{ _new_image }}"
             rec_previous: "{{ _old_image }}"
@@ -312,39 +371,39 @@
         - name: Record the late rollback ({{ rollback_window_hours | default(72) }} h)
           ansible.builtin.include_tasks: tasks/rollback_record.yml
           vars:
-            rb_service: postgres_business
+            rb_service: "{{ _service }}"
             rb_from: "{{ _old_image }}"
             rb_to: "{{ _new_image }}"
-            rb_var: postgres_business_image
+            rb_var: "{{ _image_var }}"
             rb_file: postgres.yml
             rb_anchor: "{{ _pitr_target }}"
-            rb_pitr: postgres-business
+            rb_pitr: "{{ _biz }}"
             rb_snapshots: "{{ _rb_snapshots | default({}) }}"
           when: not (force_rollback | default(false) | bool)
 
         # Base backups taken before the upgrade stay usable (same Postgres major), but a
         # fresh one on the new image makes later restores independent of the old image.
         - name: Fresh base backup on the new image (upgrade kept)
-          ansible.builtin.command: /usr/local/bin/pg-pitr-backup postgres-business
+          ansible.builtin.command: "/usr/local/bin/pg-pitr-backup {{ _biz }}"
           changed_when: true
           failed_when: false
           when: not (force_rollback | default(false) | bool)
 
         # ---- force_rollback DRILL: undo the (successful) upgrade on purpose -----------
         - name: force_rollback — roll the just-upgraded instance back (drill)
-          ansible.builtin.include_tasks: tasks/postgres_business_rollback.yml
+          ansible.builtin.include_tasks: tasks/postgres_instance_rollback.yml
           when: force_rollback | default(false) | bool
 
         - name: Drill complete
           ansible.builtin.debug:
-            msg: "force_rollback drill complete — business Postgres is back on {{ _old_image }} (restored to {{ _pitr_target }})."
+            msg: "force_rollback drill complete — {{ _biz }} is back on {{ _old_image }} (restored to {{ _pitr_target }})."
           when: force_rollback | default(false) | bool
 
       rescue:
         - name: Upgrade FAILED before anything changed — nothing to roll back
           ansible.builtin.debug:
             msg: >-
-              Business Postgres upgrade to {{ _new_image }} failed before the new image was
+              {{ _biz }} upgrade to {{ _new_image }} failed before the new image was
               started. Nothing was changed, nothing is rolled back; the instance keeps running
               {{ _old_image }}. Fix the cause and retry.
           when: not (_upgrade_touched | bool)
@@ -360,48 +419,48 @@
         - name: Record the way back (upgrade_no_rollback)
           ansible.builtin.include_tasks: tasks/rollback_record.yml
           vars:
-            rb_service: postgres_business
+            rb_service: "{{ _service }}"
             rb_from: "{{ _old_image }}"
             rb_to: "{{ _new_image }}"
-            rb_var: postgres_business_image
+            rb_var: "{{ _image_var }}"
             rb_file: postgres.yml
             rb_anchor: "{{ _pitr_target }}"
-            rb_pitr: postgres-business
+            rb_pitr: "{{ _biz }}"
             rb_snapshots: "{{ _rb_snapshots | default({}) }}"
           when: _left_as_is | default(false) | bool
 
         - name: Upgrade FAILED — rolling back
           ansible.builtin.debug:
-            msg: "Business Postgres upgrade failed. Back to {{ _old_image }}, data volume back to its anchor snapshot ({{ _pitr_target }})."
+            msg: "{{ _biz }} upgrade failed. Back to {{ _old_image }}, data volume back to its anchor snapshot ({{ _pitr_target }})."
           when: _upgrade_touched | bool and not (upgrade_no_rollback | bool)
 
         - name: Roll back (shared steps — same as the force_rollback drill)
-          ansible.builtin.include_tasks: tasks/postgres_business_rollback.yml
+          ansible.builtin.include_tasks: tasks/postgres_instance_rollback.yml
           when: _upgrade_touched | bool and not (upgrade_no_rollback | bool)
 
         - name: Fail the play so the outcome is unmistakable
           ansible.builtin.fail:
             msg: >-
               {% if not (_upgrade_touched | bool) %}
-              Business Postgres upgrade to {{ _new_image }} FAILED before anything changed — nothing rolled back.
+              {{ _biz }} upgrade to {{ _new_image }} FAILED before anything changed — nothing rolled back.
               {% elif _left_as_is | default(false) | bool %}
-              Business Postgres upgrade to {{ _new_image }} FAILED and was LEFT AS IT IS (upgrade_no_rollback):
-              both apps stay in maintenance mode, the instance runs the new image on the data the upgrade left behind.
-              Way back (72 h): ansible-playbook playbooks/upgrade-rollback.yml -e rollback_service=postgres_business
+              {{ _biz }} upgrade to {{ _new_image }} FAILED and was LEFT AS IT IS (upgrade_no_rollback):
+              the apps on it ({{ _apps | join(', ') }}) stay in maintenance mode, the instance runs the new image on the data the upgrade left behind.
+              Way back (72 h): ansible-playbook playbooks/upgrade-rollback.yml -e rollback_service={{ _service }}
               -e upgrade_confirm=YES, or the portal's "roll back" link.
               {% else %}
-              Business Postgres upgrade to {{ _new_image }} FAILED and was rolled back to
+              {{ _biz }} upgrade to {{ _new_image }} FAILED and was rolled back to
               {{ _old_image }} (data volume back at the anchor {{ _pitr_target }}).
               {% endif %}
               Investigate before retrying.
 
       # Maintenance mode comes off only when the database is reachable, no rollback failed and
-      # the failed state was not left on purpose (upgrade_no_rollback). Otherwise both apps stay
+      # the failed state was not left on purpose (upgrade_no_rollback). Otherwise the apps stay
       # frozen and the message below is the last thing in the output.
       always:
         - name: Is the database reachable?
           ansible.builtin.command:
-            argv: [docker, exec, "{{ _biz }}", pg_isready, -U, "{{ postgres_business_user }}"]
+            argv: [docker, exec, "{{ _biz }}", pg_isready, -U, "{{ _pg_user }}"]
           register: _db_ok
           changed_when: false
           failed_when: false
@@ -415,23 +474,23 @@
             argv: "{{ _immadm + ['disable-maintenance-mode'] }}"
           changed_when: true
           failed_when: false
-          when: _lift | bool
+          when: (_lift | bool) and ('immich' in _apps)
 
         - name: Resume nextcloud (maintenance off)
           ansible.builtin.command:
             argv: "{{ _occ + ['maintenance:mode', '--off'] }}"
           changed_when: true
           failed_when: false
-          when: _lift | bool
+          when: (_lift | bool) and ('nextcloud' in _apps)
 
         - name: MAINTENANCE MODE LEFT ON
           ansible.builtin.debug:
             msg: >-
-              Immich and nextcloud STAY in maintenance mode:
+              The apps on {{ _biz }} ({{ _apps | join(', ') }}) STAY in maintenance mode:
               {{ 'the failed upgrade was left as it is (upgrade_no_rollback) — roll back with upgrade-rollback.yml or the portal, or finish the upgrade by hand'
                  if (_left_as_is | default(false) | bool) else
                  ('the rollback failed (see above)' if (_rollback_failed | default(false) | bool) else 'the database is not reachable') }}.
               {{ '' if (_left_as_is | default(false) | bool) else
-                 'Decide on the database first (postgres-pitr-restore.yml to the anchor ' ~ _pitr_target ~ ', or snapshot -c business_db rollback <N>), then' }}
+                 'Decide on the database first (postgres-pitr-restore.yml to the anchor ' ~ _pitr_target ~ ', or snapshot -c ' ~ _pg_volume ~ ' rollback <N>), then' }}
               lift it: immich-admin disable-maintenance-mode, occ maintenance:mode --off.
           when: not (_lift | bool)

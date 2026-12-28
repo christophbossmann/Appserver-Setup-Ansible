@@ -1,4 +1,6 @@
-# Business Postgres instance (nextcloud + immich). See group_vars/all/postgres.yml.
+# Business Postgres instance (nextcloud + immich) — the SHARED one, being split into
+# postgres-immich + postgres-nextcloud (group_vars/all/postgres.yml). Runs while
+# postgres_business_enabled.
 owner: "999"   # postgres container user
 group: "999"
 mode: "0700"

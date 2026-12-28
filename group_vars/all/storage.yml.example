@@ -12,7 +12,7 @@
 # btrfs), app data in per-service subdirs.
 data_root: /srv
 
-data_root_business: "{{ data_root }}/business"       # immich + nextcloud + their DB (postgres-business)
+data_root_business: "{{ data_root }}/business"       # immich + nextcloud + their DBs (postgres-business -> postgres-immich / postgres-nextcloud)
 data_root_dev: "{{ data_root }}/dev"                 # n8n + its DB (postgres), Coder workspaces
 data_root_authentik: "{{ data_root }}/authentik"     # authentik + its DB
 # PITR archives (WAL + base backups) of ALL postgres instances, one subdir each. Own
@@ -32,9 +32,14 @@ cache_root: "{{ data_root }}/cache"
 # kept OUT of a system/DB rollback (roll back db + files, keep the photos → immich stays
 # consistent because its DB then references a subset of the kept photos):
 #   business_db    -> the shared postgres-business cluster (immich + nextcloud DBs)  ROLLBACK
+#   immich_db      -> Immich's own instance postgres-immich (the split)              ROLLBACK
+#   nextcloud_db   -> Nextcloud's own instance postgres-nextcloud (the split)        ROLLBACK w/ files
 #   immich_data    -> the photo library (huge, append-mostly)                        KEEP
 #   nextcloud_data -> nextcloud html + user files (coupled to the NC DB)             ROLLBACK w/ db
-# The three are SIBLING subvolumes mounted into the plain dir /srv/business (NOT nested).
+# They are SIBLING subvolumes mounted into the plain dir /srv/business (NOT nested). The
+# split (group_vars/all/postgres.yml): each app gets its own database volume, so an upgrade
+# rollback of one app no longer touches the other's database; business_db goes once both
+# apps have moved (postgres_business_enabled: false, then delete the subvolume by hand).
 #
 # App data lives in a `data/` SUBDIR of each subvolume (db/data, immich/data) so the
 # subvolume's own `.snapshots` sits BESIDE the data, never inside it — postgres refuses to
@@ -44,6 +49,8 @@ data_domains_base:
   #   (postgres refuses to start otherwise). immich/nextcloud tolerate .snapshots at
   #   their root (they only ever touch their own known subdirs), so no data/ wrapper.
   - { name: business_db,    path: "{{ data_root_business }}/db",        subdirs: [data],       nodatacow: [data], snapshot: true }
+  - { name: immich_db,      path: "{{ data_root_business }}/immich-db",    subdirs: [data],    nodatacow: [data], snapshot: true }
+  - { name: nextcloud_db,   path: "{{ data_root_business }}/nextcloud-db", subdirs: [data],    nodatacow: [data], snapshot: true }
   - { name: immich_data,    path: "{{ data_root_business }}/immich",    subdirs: [],                              snapshot: true }
   - { name: nextcloud_data, path: "{{ data_root_business }}/nextcloud", subdirs: [html, data],                    snapshot: true }
   # dev: n8n DB (db/) + Coder (stacks/coder, only where it runs): server DB, workspace homes + DBs
@@ -51,7 +58,7 @@ data_domains_base:
   - { name: authentik, path: "{{ data_root_authentik }}", subdirs: [db],                                nodatacow: [db],              snapshot: true }
   # snapshot: false -> subvolume only (no @..._snapshots, no snapper config). Keeps the
   # archives out of every other subvolume's snapshots.
-  - { name: pg_archive, path: "{{ pg_archive_root }}", subdirs: [postgres, authentik, postgres-business], snapshot: false }
+  - { name: pg_archive, path: "{{ pg_archive_root }}", subdirs: [postgres, authentik, postgres-business, postgres-immich, postgres-nextcloud], snapshot: false }
   # Caches that churn constantly (rclone VFS cache of the Storage Box). Inside @ every root
   # snapshot pinned evicted cache files; a cache needs no snapshots at all.
   - { name: cache, path: "{{ cache_root }}", subdirs: [rclone-storagebox], snapshot: false }

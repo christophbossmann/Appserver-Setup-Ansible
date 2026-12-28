@@ -39,7 +39,7 @@ forward-auth, admins only (so the SSO's MFA applies).
 - **Confirm page** per upgrade: findings now → in the new version (as scanned), what
   happens on failure, and the result of the pre-checks. After the click it follows the run
   and its Ansible log live. For the database-backed upgrades (immich, nextcloud, authentik,
-  postgres_business) a checkbox **"Debug: no automatic rollback"** passes
+  postgres_business / postgres_immich / postgres_nextcloud) a checkbox **"Debug: no automatic rollback"** passes
   `-e upgrade_no_rollback=true` to the playbook: a failed upgrade is then left as it is for
   inspection, the apps stay in maintenance mode, and the overview offers the roll back for
   72 h like after a kept upgrade (see playbooks/README.md, "Shared options").

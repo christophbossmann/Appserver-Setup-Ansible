@@ -76,8 +76,10 @@ storagebox_backup_ssh_host_keys: "{{ storagebox_backup_remote | default('') | le
 # target only.
 storagebox_backup_tls_store: "{{ storagebox_backup_remote | default('') | length > 0 }}"
 storagebox_backup_tls_store_dir: "{{ caddy_acme_cert_store | default('/var/lib/caddy/.local/share/caddy') }}"
-# name = file name on the box; container/user/db = where pg_dump runs.
+# name = file name on the box; container/user/db = where pg_dump runs. The business apps'
+# entries follow the instance each app is on (immich_db_host / nextcloud_db_host — the shared
+# postgres-business or the app's own one after the split), so a set always holds the live DB.
 storagebox_backup_databases:
   - { name: authentik, container: authentik-postgres, user: authentik, db: authentik }
-  - { name: immich, container: "{{ postgres_business_container | default('postgres-business') }}", user: "{{ postgres_business_user | default('business') }}", db: "{{ immich_db_name | default('immich') }}" }
-  - { name: nextcloud, container: "{{ postgres_business_container | default('postgres-business') }}", user: "{{ postgres_business_user | default('business') }}", db: "{{ nextcloud_db_name | default('nextcloud') }}" }
+  - { name: immich, container: "{{ immich_db_host | default('postgres-business') }}", user: "{{ immich_db_admin_user | default('business') }}", db: "{{ immich_db_name | default('immich') }}" }
+  - { name: nextcloud, container: "{{ nextcloud_db_host | default('postgres-business') }}", user: "{{ nextcloud_db_admin_user | default('business') }}", db: "{{ nextcloud_db_name | default('nextcloud') }}" }

@@ -1,29 +1,29 @@
 ---
-# Roll the business instance + immich back to the pre-upgrade anchor. Included by
+# Roll immich's database instance (immich_db_host) + immich back to the pre-upgrade anchor. Included by
 # immich-upgrade.yml from BOTH the rescue (on failure) and the force_rollback drill path
 # (after a successful upgrade). Does NOT fail the play on its own — the caller decides that
 # (a database rollback that fails does, see db_snapshot_rollback.yml). immich is in
 # maintenance mode (write-frozen); the database rollback stops the instance itself.
 # Expects play vars: _pitr_target, _pitr_restore_point, _rollback_version, _rb_snapshots,
 # upgrade_health_retries.
-- name: Roll the business instance back to the anchor snapshot
+- name: Roll the database instance back to the anchor snapshot
   ansible.builtin.include_tasks: db_snapshot_rollback.yml
   vars:
-    dsr_instance: postgres-business
-    dsr_config: business_db
-    dsr_number: "{{ _rb_snapshots.business_db }}"
-  when: _rb_snapshots.business_db is defined
+    dsr_instance: "{{ immich_db_host | default('postgres-business') }}"
+    dsr_config: "{{ immich_db_volume | default('business_db') }}"
+    dsr_number: "{{ _rb_snapshots[immich_db_volume | default('business_db')] }}"
+  when: (immich_db_volume | default('business_db')) in _rb_snapshots
 
-# No snapshot of the database volume (no snapper config business_db on this host): PITR to the
+# No snapshot of the database volume (no snapper config for it on this host): PITR to the
 # restore point set at the anchor instead.
-- name: Roll the business instance back by PITR (no anchor snapshot on this host)
+- name: Roll the database instance back by PITR (no anchor snapshot on this host)
   ansible.builtin.include_tasks: pitr_restore.yml
   vars:
-    pitr_instance: postgres-business
+    pitr_instance: "{{ immich_db_host | default('postgres-business') }}"
     pitr_target_time: "{{ _pitr_target }}"
     pitr_target_name: "{{ _pitr_restore_point | default('') }}"
     pitr_keep_old: false
-  when: _rb_snapshots.business_db is not defined
+  when: (immich_db_volume | default('business_db')) not in _rb_snapshots
 
 # NOTE: group_vars needs NO revert here — the upgrade playbook only persists the new
 # version AFTER a fully verified, kept upgrade, so on any rollback the file still holds

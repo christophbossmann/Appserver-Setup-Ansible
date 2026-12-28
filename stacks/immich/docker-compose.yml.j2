@@ -1,14 +1,14 @@
 services:
-  # One-shot init against the SHARED postgres instance (stacks/postgres), run
-  # as the instance superuser. Creates the least-privilege setup for immich:
+  # One-shot init against immich's postgres instance (immich_db_host — the shared
+  # postgres-business or its own postgres-immich), run as the instance superuser. Creates the least-privilege setup for immich:
   #   1. role {{ immich_db_user }} (LOGIN, no superuser) — password kept in
   #      sync with the vault on every recreate
   #   2. database {{ immich_db_name }} OWNED by that role
   #   3. the extensions immich's migrations expect, pre-created as superuser
   #      (vchord is untrusted — the immich role could not create it itself;
   #      immich runs CREATE EXTENSION IF NOT EXISTS and finds them present)
-  #   4. REVOKE CONNECT on the n8n DB for non-superusers — a compromised
-  #      immich cannot even connect to it
+  #   4. REVOKE CONNECT on the instance's other/maintenance DB for non-superusers
+  #      — a compromised immich cannot even connect to it
   immich-db-init:
     image: {{ postgres_image }}
     container_name: immich-db-init
@@ -30,7 +30,7 @@ services:
         for ext in 'vchord CASCADE' unaccent cube earthdistance pg_trgm; do
           $$PSQL -d {{ immich_db_name }} -c "CREATE EXTENSION IF NOT EXISTS $$ext"
         done
-        $$PSQL -d postgres -c "REVOKE CONNECT ON DATABASE {{ (immich_db_host | default('postgres') == 'postgres') | ternary(postgres_db, postgres_business_db) }} FROM PUBLIC"
+        $$PSQL -d postgres -c "REVOKE CONNECT ON DATABASE {{ immich_db_admin_db | default((immich_db_host | default('postgres') == 'postgres') | ternary(postgres_db, postgres_business_db)) }} FROM PUBLIC"
 
   immich-server:
     image: {{ immich_image }}

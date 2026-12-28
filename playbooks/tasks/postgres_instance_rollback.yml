@@ -1,0 +1,61 @@
+---
+# Roll a business Postgres instance back to the pre-upgrade image + anchor. Included by
+# postgres-instance-upgrade.yml from BOTH the rescue (on failure) and the force_rollback drill
+# path. Does NOT fail the play on its own — the caller decides that (a database rollback that
+# fails does, see db_snapshot_rollback.yml). The apps on the instance are still in maintenance
+# mode. Expects play facts: _biz (container = stack = PITR instance name), _pg_user, _pg_volume,
+# _image_var, _old_image, _apps, _pitr_target, _pitr_restore_point, _rb_snapshots,
+# upgrade_health_retries.
+#
+# Order matters: the OLD image first, then the data. The snapshot puts the data dir back to
+# the pre-upgrade moment, so the extensions inside the databases are back at the version the
+# old image's libraries belong to.
+- name: The pre-upgrade image for the stack
+  ansible.builtin.set_fact:
+    "{{ _image_var }}": "{{ _old_image }}"
+
+- name: Redeploy the instance with the pre-upgrade image (no pull — it is local)
+  ansible.builtin.include_role:
+    name: compose_stack
+  vars:
+    stack: "{{ _biz }}"
+    compose_stack_pull: false
+
+- name: Roll the instance back to the anchor snapshot
+  ansible.builtin.include_tasks: db_snapshot_rollback.yml
+  vars:
+    dsr_instance: "{{ _biz }}"
+    dsr_config: "{{ _pg_volume }}"
+    dsr_number: "{{ _rb_snapshots[_pg_volume] }}"
+  when: _pg_volume in _rb_snapshots
+
+# No snapshot of the database volume (no snapper config for it on this host): PITR to the
+# restore point set at the anchor instead.
+- name: Roll the instance back by PITR (no anchor snapshot on this host)
+  ansible.builtin.include_tasks: pitr_restore.yml
+  vars:
+    pitr_instance: "{{ _biz }}"
+    pitr_target_time: "{{ _pitr_target }}"
+    pitr_target_name: "{{ _pitr_restore_point | default('') }}"
+    pitr_keep_old: false
+  when: _pg_volume not in _rb_snapshots
+
+- name: Restart the apps on the instance (fresh connections to the restored instance)
+  ansible.builtin.shell: >-
+    docker restart
+    {{ 'immich-server' if 'immich' in _apps else '' }}
+    {{ 'nextcloud nextcloud-cron' if 'nextcloud' in _apps else '' }}
+  changed_when: true
+  failed_when: false
+  when: _apps | length > 0
+
+- name: Wait for immich to be healthy again (so maintenance can be lifted)
+  ansible.builtin.command:
+    argv: [docker, inspect, immich-server, -f, "{{ '{{.State.Health.Status}}' }}"]
+  register: _ihrb
+  until: (_ihrb.stdout | trim) == 'healthy'
+  retries: "{{ upgrade_health_retries | default(60) }}"
+  delay: 5
+  changed_when: false
+  failed_when: false
+  when: "'immich' in _apps"

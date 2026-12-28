@@ -9,26 +9,28 @@
 #                                   # maintenance mode); the way back is recorded for 72 h —
 #                                   # upgrade-rollback.yml -e rollback_service=nextcloud, or the portal
 #
-# WHY both apps are quiesced: nextcloud + immich share the `postgres-business` instance.
-# A rollback puts the WHOLE instance (both DBs) back to the pre-upgrade moment, so immich MUST
-# be write-frozen for the entire window — otherwise its writes during the nextcloud upgrade
-# would be lost on rollback. Order of events (see immich-upgrade.yml for the reasoning):
+# The database: nextcloud's instance (nextcloud_db_host — its own postgres-nextcloud after the
+# split, or the shared postgres-business before it). A rollback puts the WHOLE instance back to
+# the pre-upgrade moment, so WHILE immich still shares it, immich MUST be write-frozen for the
+# entire window — otherwise its writes during the nextcloud upgrade would be lost on rollback.
+# On its own instance immich is not touched at all. Order of events (see immich-upgrade.yml):
 #   1. the new image is PULLED first — a registry failure changes nothing;
-#   2. immich into maintenance mode, nextcloud into maintenance mode, the anchor: a restore
-#      point, a WAL switch, a CHECKPOINT, btrfs snapshots of the database volume business_db
-#      and both apps' data (tasks/rollback_prepare.yml), a copy of the program dir;
+#   2. (immich into maintenance mode if it shares the instance,) nextcloud into maintenance
+#      mode, the anchor: a restore point, a WAL switch, a CHECKPOINT, btrfs snapshots of the
+#      database volume and the data of the apps on the instance (tasks/rollback_prepare.yml),
+#      a copy of the program dir;
 #   3. the new image runs its own DB upgrade (_upgrade_touched — from here on a failure rolls
 #      back: the database volume to its anchor snapshot (tasks/db_snapshot_rollback.yml), the
 #      pre-upgrade program dir + old image back);
-#   4. immich leaves maintenance mode only when the database is reachable and no rollback
-#      failed — otherwise both apps stay frozen and the output says so.
+#   4. maintenance mode comes off only when the database is reachable and no rollback
+#      failed — otherwise the apps stay frozen and the output says so.
 #
 # WHY the program dir is copied: the official image keeps Nextcloud's CODE in the persistent
 # html dir (not only in the image) and the new image overwrites it there. The old image
 # refuses to start on newer code ("downgrading is not supported") — so a rollback needs the
 # old html dir (code + config + custom_apps) back, not just the old image. The user files
 # live in the separate data dir and are not touched by an upgrade.
-# immich is always restarted at the end (always:), whatever happened.
+# The maintenance modes are always handled at the end (always:), whatever happened.
 #
 # Nextcloud only supports ONE major hop per upgrade (e.g. 31 -> 32). Don't skip majors.
 # Controller preflight: fail fast if the SSH key needs a passphrase but isn't in an agent.
@@ -44,10 +46,11 @@
     force_rollback: false           # DRILL: roll back at the end even on success
     upgrade_no_rollback: false      # DEBUG: on failure leave the failed state, record the way back
     upgrade_health_retries: 60      # health/status poll attempts (x5s); lower for drills
-    _biz: postgres-business
+    _biz: "{{ nextcloud_db_host | default('postgres-business') }}"                    # nextcloud's database instance
+    _shared: "{{ (immich_db_host | default('postgres-business')) == (nextcloud_db_host | default('postgres-business')) }}"   # immich on the same one?
     _occ: ["docker", "exec", "-u", "www-data", "nextcloud", "php", "occ"]
     _immadm: ["docker", "exec", "immich-server", "immich-admin"]
-    _psql: ["docker", "exec", "postgres-business", "psql", "-U", "{{ postgres_business_user }}", "-v", "ON_ERROR_STOP=1", "-XAt"]
+    _psql: ["docker", "exec", "{{ nextcloud_db_host | default('postgres-business') }}", "psql", "-U", "{{ nextcloud_db_admin_user | default(postgres_business_user) }}", "-v", "ON_ERROR_STOP=1", "-XAt"]
     _snap_dir: "{{ backup_dump_dir }}/upgrade"
   tasks:
     - name: Safety guard
@@ -85,18 +88,19 @@
       delay: 30
       changed_when: true
 
-    # ---- 2. QUIESCE BOTH APPS (immich write-freeze + nextcloud maintenance) + ANCHOR -----
-    - name: Quiesce immich via its native maintenance mode (stays up, rejects writes)
+    # ---- 2. QUIESCE THE APPS ON THE INSTANCE (immich write-freeze if shared + nextcloud maintenance) + ANCHOR
+    - name: Quiesce immich via its native maintenance mode (shares the instance — stays up, rejects writes)
       ansible.builtin.command:
         argv: "{{ _immadm + ['enable-maintenance-mode'] }}"
       changed_when: true
+      when: _shared | bool
 
     - name: Nextcloud into maintenance mode (freeze for a clean anchor)
       ansible.builtin.command:
         argv: "{{ _occ + ['maintenance:mode', '--on'] }}"
       changed_when: true
 
-    - name: Capture the anchor time (UTC, from the business instance itself)
+    - name: Capture the anchor time (UTC, from the database instance itself)
       ansible.builtin.command:
         argv: "{{ _psql + ['-c', \"select to_char(now() at time zone 'utc','YYYY-MM-DD HH24:MI:SS')\"] }}"
       register: _anchor
@@ -115,8 +119,8 @@
         argv: "{{ _psql + ['-c', \"select pg_create_restore_point('\" ~ _pitr_restore_point ~ \"')\", '-c', 'select pg_switch_wal()', '-c', 'checkpoint'] }}"
       changed_when: false
 
-    # The snapshots the rollback works with (database volume + both apps' data), taken at
-    # this very moment (tasks/rollback_prepare.yml -> _rb_snapshots).
+    # The snapshots the rollback works with (database volume + the data of the apps on the
+    # instance), taken at this very moment (tasks/rollback_prepare.yml -> _rb_snapshots).
     - name: Snapshot the volumes for the rollback
       ansible.builtin.include_tasks: tasks/rollback_prepare.yml
       vars:
@@ -257,7 +261,7 @@
             rb_var: nextcloud_version
             rb_file: nextcloud.yml
             rb_anchor: "{{ _pitr_target }}"
-            rb_pitr: postgres-business
+            rb_pitr: "{{ _biz }}"
             rb_snapshots: "{{ _rb_snapshots | default({}) }}"
           when: not (force_rollback | default(false) | bool)
 
@@ -274,7 +278,7 @@
 
         - name: Drill complete
           ansible.builtin.debug:
-            msg: "force_rollback drill complete — nextcloud rolled back to {{ _rollback_version }} (business restored to {{ _pitr_target }})."
+            msg: "force_rollback drill complete — nextcloud rolled back to {{ _rollback_version }} ({{ _biz }} back at the anchor {{ _pitr_target }})."
           when: force_rollback | default(false) | bool
 
       rescue:
@@ -310,14 +314,14 @@
             rb_var: nextcloud_version
             rb_file: nextcloud.yml
             rb_anchor: "{{ _pitr_target }}"
-            rb_pitr: postgres-business
+            rb_pitr: "{{ _biz }}"
             rb_snapshots: "{{ _rb_snapshots | default({}) }}"
           when: _left_as_is | default(false) | bool
 
         - name: Upgrade FAILED — rolling back
           ansible.builtin.debug:
             msg: >-
-              Nextcloud upgrade failed. Business instance back to its anchor snapshot ({{ _pitr_target }}),
+              Nextcloud upgrade failed. {{ _biz }} back to its anchor snapshot ({{ _pitr_target }}),
               pre-upgrade program dir + {{ _rollback_version }} image back.
           when: _upgrade_touched | bool and not (upgrade_no_rollback | bool)
 
@@ -332,23 +336,23 @@
               Nextcloud upgrade to {{ nextcloud_upgrade_version }} FAILED before anything changed — nothing rolled back.
               {% elif _left_as_is | default(false) | bool %}
               Nextcloud upgrade to {{ nextcloud_upgrade_version }} FAILED and was LEFT AS IT IS (upgrade_no_rollback):
-              both apps stay in maintenance mode, the business instance and the program dir hold what the upgrade did.
+              the apps on {{ _biz }} stay in maintenance mode, the instance and the program dir hold what the upgrade did.
               Way back (72 h): ansible-playbook playbooks/upgrade-rollback.yml -e rollback_service=nextcloud
               -e upgrade_confirm=YES, or the portal's "roll back" link.
               {% else %}
               Nextcloud upgrade to {{ nextcloud_upgrade_version }} FAILED and was rolled back to
-              {{ _rollback_version }} (business instance back at the anchor {{ _pitr_target }}).
+              {{ _rollback_version }} ({{ _biz }} back at the anchor {{ _pitr_target }}).
               {% endif %}
               Investigate before retrying.
 
       # Maintenance mode comes off only when the database is reachable and no rollback failed.
-      # Otherwise both apps stay frozen on purpose (a half-migrated database must not be written
+      # Otherwise the apps stay frozen on purpose (a half-migrated database must not be written
       # to) and the message below is the last thing in the output. Nextcloud's own maintenance
       # flag is handled by the upgrade / the rollback; here it is only lifted when it was left on.
       always:
         - name: Is the database reachable?
           ansible.builtin.command:
-            argv: [docker, exec, "{{ _biz }}", pg_isready, -U, "{{ postgres_business_user }}"]
+            argv: [docker, exec, "{{ _biz }}", pg_isready, -U, "{{ nextcloud_db_admin_user | default(postgres_business_user) }}"]
           register: _db_ok
           changed_when: false
           failed_when: false
@@ -357,12 +361,12 @@
           ansible.builtin.set_fact:
             _lift: "{{ _db_ok.rc == 0 and not (_rollback_failed | default(false) | bool) and not (_left_as_is | default(false) | bool) }}"
 
-        - name: Resume immich (leave its maintenance mode)
+        - name: Resume immich (leave its maintenance mode — it shares the instance)
           ansible.builtin.command:
             argv: "{{ _immadm + ['disable-maintenance-mode'] }}"
           changed_when: true
           failed_when: false
-          when: _lift | bool
+          when: (_lift | bool) and (_shared | bool)
 
         - name: Nextcloud out of maintenance (if the upgrade or rollback left it on)
           ansible.builtin.command:
@@ -374,11 +378,11 @@
         - name: MAINTENANCE MODE LEFT ON
           ansible.builtin.debug:
             msg: >-
-              Immich and nextcloud STAY in maintenance mode:
+              Nextcloud{{ ' and immich' if _shared | bool else '' }} STAY{{ 'S' if not (_shared | bool) else '' }} in maintenance mode:
               {{ 'the failed upgrade was left as it is (upgrade_no_rollback) — roll back with upgrade-rollback.yml or the portal, or finish the upgrade by hand'
                  if (_left_as_is | default(false) | bool) else
                  ('the rollback failed (see above)' if (_rollback_failed | default(false) | bool) else 'the database is not reachable') }}.
               {{ '' if (_left_as_is | default(false) | bool) else
-                 'Decide on the database first (postgres-pitr-restore.yml to the anchor ' ~ _pitr_target ~ ', or snapshot -c business_db rollback <N>), then' }}
-              lift it: immich-admin disable-maintenance-mode, occ maintenance:mode --off.
+                 'Decide on the database first (postgres-pitr-restore.yml to the anchor ' ~ _pitr_target ~ ', or snapshot -c ' ~ (nextcloud_db_volume | default('business_db')) ~ ' rollback <N>), then' }}
+              lift it: occ maintenance:mode --off{{ ', immich-admin disable-maintenance-mode' if _shared | bool else '' }}.
           when: not (_lift | bool)

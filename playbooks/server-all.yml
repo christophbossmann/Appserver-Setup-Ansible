@@ -28,7 +28,12 @@
     deploy_immich: "{{ 'immich' in (caddy_services | default({})) }}"
     deploy_immich_uploader: "{{ 'immich_uploader' in (caddy_services | default({})) }}"
     deploy_nextcloud: "{{ 'nextcloud' in (caddy_services | default({})) }}"
-    deploy_business_db: "{{ (deploy_immich | bool) or (deploy_nextcloud | bool) }}"
+    # Databases of the business apps (group_vars/all/postgres.yml): the shared postgres-business
+    # while postgres_business_enabled, and each app's own instance where enabled — the split
+    # (postgres-split-migrate.yml moves an app over; the instance must be up before that).
+    deploy_business_db: "{{ (postgres_business_enabled | default(true) | bool) and ((deploy_immich | bool) or (deploy_nextcloud | bool)) }}"
+    deploy_immich_db: "{{ (postgres_immich_enabled | default(false) | bool) and (deploy_immich | bool) }}"
+    deploy_nextcloud_db: "{{ (postgres_nextcloud_enabled | default(false) | bool) and (deploy_nextcloud | bool) }}"
   # Versions an on-host upgrade changed since the config repo was last touched are taken
   # over BEFORE anything is deployed (else this run would quietly downgrade the service).
   pre_tasks:
@@ -64,12 +69,14 @@
     #               Always append it to whatever layers you deploy.
     #   platform  : shared services — authentik(SSO), monitoring, dozzle, headscale/headplane,
     #               backup(restic+pitr)
-    #   business  : the business bundle — shared DB (postgres-business) + rclone image +
+    #   business  : the business bundle — the apps' databases (postgres-business while shared,
+    #               postgres-immich / postgres-nextcloud after the split) + rclone image +
     #               immich(+uploader) + nextcloud.
-    #               SPLIT: `immich` and `nextcloud` are each independently deployable — the
-    #               shared bits (postgres-business, rclone_ldap_image) carry the immich AND
-    #               nextcloud tags, so `--tags immich,nextcloud` gives the apps + shared DB but
-    #               NOT the uploader (business-only); `--tags business` adds it.
+    #               `immich` and `nextcloud` are each independently deployable — the shared
+    #               bits (postgres-business, rclone_ldap_image) carry the immich AND nextcloud
+    #               tags, each app's own instance only its app's tag, so `--tags immich,nextcloud`
+    #               gives the apps + their DBs but NOT the uploader (business-only);
+    #               `--tags business` adds it.
     #   (dev/experimental/optional keep their own single tags: n8n, komodo, coder,
     #    playwright_mcp, cockpit, postgres, pgadmin)
     #    NB `pgadmin` needs `platform` (authentik net) up + a host-matched
@@ -102,8 +109,10 @@
     # cached; the stacks reference it with pull_policy: never). NOT in base — only built if a
     # consumer is actually deployed.
     - { role: rclone_ldap_image, tags: [rclone_ldap_image, business, immich, nextcloud, n8n], when: "(deploy_business_db | bool) or ('n8n' in (caddy_services | default({})))" }
-    - { role: compose_stack, vars: { stack: postgres }, tags: [postgres], when: "'n8n' in (caddy_services | default({}))" }   # dev/shared instance (n8n); NOT needed by immich/nextcloud (they use postgres-business)
+    - { role: compose_stack, vars: { stack: postgres }, tags: [postgres], when: "'n8n' in (caddy_services | default({}))" }   # dev/shared instance (n8n); NOT needed by immich/nextcloud (they have their own)
     - { role: compose_stack, vars: { stack: postgres-business }, tags: [business, postgres, postgres_business, immich, nextcloud], when: "deploy_business_db | bool" }   # shared DB for immich+nextcloud — tagged with both so either app pulls it standalone
+    - { role: compose_stack, vars: { stack: postgres-immich }, tags: [business, postgres, postgres_immich, immich], when: "deploy_immich_db | bool" }         # Immich's own instance (the split)
+    - { role: compose_stack, vars: { stack: postgres-nextcloud }, tags: [business, postgres, postgres_nextcloud, nextcloud], when: "deploy_nextcloud_db | bool" }   # Nextcloud's own instance (the split)
     # Authentik EARLY (right after postgres creates the backend net): it is the
     # auth foundation — every later service is immediately usable (OIDC/forward-
     # auth/LDAP logins) the moment it comes up, and anything with a deploy-time
@@ -149,7 +158,9 @@
     - { role: nextcloud_storage, tags: [business, nextcloud], when: "deploy_nextcloud | bool" }   # data dir on the Storage Box (nextcloud_data_external): one-time migration BEFORE the stack
     - { role: compose_stack, vars: { stack: nextcloud }, tags: [business, nextcloud], when: "deploy_nextcloud | bool" }
     - { role: compose_retire, vars: { stack: nextcloud }, tags: [business, nextcloud], when: "not (deploy_nextcloud | bool)" }
-    - { role: compose_retire, vars: { stack: postgres-business }, tags: [business, postgres, postgres_business, immich, nextcloud], when: "not (deploy_business_db | bool)" }   # after its apps
+    - { role: compose_retire, vars: { stack: postgres-business }, tags: [business, postgres, postgres_business, immich, nextcloud], when: "not (deploy_business_db | bool)" }   # after its apps (also step 2 of the split: postgres_business_enabled false)
+    - { role: compose_retire, vars: { stack: postgres-immich }, tags: [business, postgres, postgres_immich, immich], when: "not (deploy_immich_db | bool)" }
+    - { role: compose_retire, vars: { stack: postgres-nextcloud }, tags: [business, postgres, postgres_nextcloud, nextcloud], when: "not (deploy_nextcloud_db | bool)" }
     - { role: box_restore, vars: { box_restore_phase: business }, tags: [always], when: (restore_apps | default('') | string | length) > 0 }
     - { role: nextcloud_bootstrap, tags: [business, nextcloud], when: "deploy_nextcloud | bool" }   # occ: wire user_oidc to Authentik
     - { role: github_runner, tags: [github_runner], when: "(github_runners | default([])) | length > 0" }   # deployments from GitHub (host_vars of the deploying host only; run hardening first)

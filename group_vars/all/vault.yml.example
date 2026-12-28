@@ -43,6 +43,8 @@ vault_cloudflared_tunnel_connector_token_myserver: "CHANGEME-tunnel-connector-to
 # --- Postgres / pgAdmin -------------------------------------------------------
 vault_postgres_password: "CHANGEME"
 vault_postgres_business_password: "CHANGEME"   # postgres-business instance (immich/nextcloud DBs)
+vault_postgres_immich_password: "CHANGEME"     # postgres-immich instance superuser (the split; openssl rand -hex 24)
+vault_postgres_nextcloud_password: "CHANGEME"  # postgres-nextcloud instance superuser (the split; openssl rand -hex 24)
 vault_pgadmin_password: "CHANGEME"          # applied on FIRST START only
 
 # --- Immich DB owner (unprivileged role, owns only the immich database) -------

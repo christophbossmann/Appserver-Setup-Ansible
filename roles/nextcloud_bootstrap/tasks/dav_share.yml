@@ -2,7 +2,7 @@
 # Share ONE owner collection (calendar / tasklist / addressbook) with other users.
 # Nextcloud keeps DAV shares in the oc_dav_shares table; the official DAV sharing
 # POST returns 501 in this version, so we upsert the share rows directly against
-# the business Postgres (idempotent). The owner-side collection + its objects are
+# Nextcloud's Postgres instance (nextcloud_db_host; idempotent). The owner-side collection + its objects are
 # already created/imported by the reused dav_import pass (main.yml appends the
 # shared entries to the matching import loop) — here we only add the shares.
 #   resourceid = id of the owner's collection in oc_calendars / oc_addressbooks
@@ -23,7 +23,7 @@
       SHAREES="{% for e in item.share_with | default([]) %}{{ e.user }}:{{ '3' if (e.access | default('read-write')) == 'read-only' else '2' }} {% endfor %}"
       CREATE='{{ (nextcloud_imports_create_users | default(true)) | ternary("true", "false") }}'
       if [ "$KIND" = addressbook ]; then TBL=oc_addressbooks; DTYPE=addressbook; else TBL=oc_calendars; DTYPE=calendar; fi
-      sq() { docker exec postgres-business psql -U business -d nextcloud -tAc "$1"; }
+      sq() { docker exec {{ nextcloud_db_host | default('postgres-business') }} psql -U {{ nextcloud_db_admin_user | default('business') }} -d {{ nextcloud_db_name | default('nextcloud') }} -tAc "$1"; }
       RID=$(sq "SELECT id FROM $TBL WHERE principaluri='principals/users/$OWNER' AND uri='$COLL' LIMIT 1" | tr -d '[:space:]')
       if [ -z "$RID" ]; then echo "SHARE_FAILED no-collection:$OWNER/$COLL"; exit 1; fi
       CH=0

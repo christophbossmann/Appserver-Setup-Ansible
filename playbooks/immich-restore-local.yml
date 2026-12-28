@@ -24,10 +24,11 @@
 # disk/Storage Box but not in the restored DB (uploads newer than the dump) as normal uploads
 # of their owner — same as the standalone playbooks/immich-reimport-orphans.yml.
 #
-# Immich's DB lives on the `postgres-business` instance (superuser `business`); the
-# restore only touches the `immich` database there, so Nextcloud (same instance) is
-# unaffected — only immich-server + immich-machine-learning are stopped (to release
-# DB connections for pg_restore --clean), then restarted. rsync PUSHES from the
+# Immich's DB lives on the instance immich_db_host names (the shared `postgres-business`,
+# or its own `postgres-immich` after the split; superuser immich_db_admin_user); the
+# restore only touches the `immich` database there, so Nextcloud (even on the same
+# instance) is unaffected — only immich-server + immich-machine-learning are stopped (to
+# release DB connections for pg_restore --clean), then restarted. rsync PUSHES from the
 # controller up to the host (delegate_to localhost, direct rsync over SSH —
 # synchronize breaks on the WSL controller). --rsync-path=sudo rsync writes the
 # root-owned target dir.
@@ -39,7 +40,7 @@
   become: true
   vars:
     immich_restore_files: true          # the upload dir (the actual photos/videos)
-    immich_restore_db: true             # albums/faces/metadata (postgres-business.immich)
+    immich_restore_db: true             # albums/faces/metadata (the immich database on immich_db_host)
     # Derived data — only takes effect when the backup HAS the dir. false = skip it and
     # leave the live copy untouched (then regenerate via the Immich job queues).
     immich_restore_thumbs: true         # thumbs/
@@ -51,8 +52,8 @@
     _tgt_user: "{{ hostvars[inventory_hostname].ansible_user | default('ansible') }}"
     _ssh: "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
     _remote_dump: /opt/backups/restore-immich-db.dump
-    _biz: "{{ postgres_business_container }}"
-    _bu: "{{ postgres_business_user }}"
+    _biz: "{{ immich_db_host | default(postgres_business_container) }}"
+    _bu: "{{ immich_db_admin_user | default(postgres_business_user) }}"
   tasks:
     - name: Safety guard
       ansible.builtin.assert:

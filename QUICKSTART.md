@@ -197,10 +197,16 @@ ansible-playbook playbooks/authentik-upgrade.yml --limit <host> \
 # ...anything else from playbooks/vars/upgrade_catalog.yml (grafana, prometheus, dozzle, acme_dns, …):
 ansible-playbook playbooks/stack-upgrade.yml --limit <host> \
   -e upgrade_service=<name> -e upgrade_version=<tag> -e upgrade_confirm=YES
-# ...the shared database IMAGE of immich + nextcloud (same Postgres major only; updates the
-# vector extensions + reindexes; both apps are in maintenance meanwhile):
-ansible-playbook playbooks/postgres-business-upgrade.yml --limit <host> \
-  -e postgres_business_upgrade_version=16-vectorchordX.Y.Z -e upgrade_confirm=YES
+# ...the database IMAGE of a business instance (same Postgres major only; updates the vector
+# extensions + reindexes where present; the apps on that instance are in maintenance meanwhile):
+ansible-playbook playbooks/postgres-instance-upgrade.yml --limit <host> \
+  -e postgres_immich_upgrade_version=16-vectorchordX.Y.Z -e upgrade_confirm=YES   # or postgres_business_… / postgres_nextcloud_…
+# ...the database SPLIT (one instance per app, group_vars/all/postgres.yml): enable the app's
+# instance (postgres_<app>_enabled: true), deploy it, then move the app over — one app per run:
+ansible-playbook playbooks/server-all.yml --limit <host> --tags storage,postgres_immich,postgres_nextcloud,postgres_pitr,monitoring
+ansible-playbook playbooks/postgres-split-migrate.yml --limit <host> -e migrate_app=nextcloud -e migrate_confirm=YES
+ansible-playbook playbooks/server-all.yml --limit <host> --tags backup,monitoring,local_upgrade   # after EVERY move: scripts/portal render the DB host
+# (both moved and stable: postgres_business_enabled: false + a server-all run retires the old instance)
 # ...the SERVER itself: all packages (Docker, Tailscale, Ubuntu), a newer Caddy build, and —
 # with packages-reboot — a reboot if one is required (host_upgrade_mode=reboot: just reboot).
 # A Docker upgrade restarts every container once.
@@ -214,10 +220,10 @@ ansible-playbook playbooks/upgrade-rollback.yml --limit <host> -e rollback_servi
 
 # POINT-IN-TIME RECOVERY of a whole postgres instance (DESTRUCTIVE, every DB on it):
 ansible-playbook playbooks/postgres-pitr-restore.yml --limit <host> \
-  -e pitr_instance=postgres-business -e pitr_target_time="YYYY-MM-DD HH:MM:SS+00" -e pitr_confirm=YES
+  -e pitr_instance=postgres-immich -e pitr_target_time="YYYY-MM-DD HH:MM:SS+00" -e pitr_confirm=YES
 
 # After a btrfs SNAPSHOT rollback of a DB data subvolume (snapper/`snapshot`), run ON THE HOST:
-#   sudo pg-pitr-backup --after-rollback <instance>     # e.g. postgres-business, authentik
+#   sudo pg-pitr-backup --after-rollback <instance>     # e.g. postgres-immich, postgres-nextcloud, authentik
 # (archive still holds the discarded future's WAL under the same names -> archiving stalls;
 #  this rotates wal/ aside + takes a fresh base backup. Prefer PITR for intended DB time travel.)
 
