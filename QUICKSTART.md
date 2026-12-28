@@ -206,7 +206,9 @@ ansible-playbook playbooks/postgres-instance-upgrade.yml --limit <host> \
 ansible-playbook playbooks/server-all.yml --limit <host> --tags storage,postgres_immich,postgres_nextcloud,postgres_pitr,monitoring
 ansible-playbook playbooks/postgres-split-migrate.yml --limit <host> -e migrate_app=nextcloud -e migrate_confirm=YES
 ansible-playbook playbooks/server-all.yml --limit <host> --tags backup,monitoring,local_upgrade   # after EVERY move: scripts/portal render the DB host
-# (both moved and stable: postgres_business_enabled: false + a server-all run retires the old instance)
+# (both moved and stable: postgres_business_enabled: false, then this run stops the old instance and
+#  drops it from PITR, exporters, alerts and the portal — its data stays until deleted by hand)
+ansible-playbook playbooks/server-all.yml --limit <host> --tags postgres_business,postgres_pitr,backup,local_upgrade,monitoring
 # ...the SERVER itself: all packages (Docker, Tailscale, Ubuntu), a newer Caddy build, and —
 # with packages-reboot — a reboot if one is required (host_upgrade_mode=reboot: just reboot).
 # A Docker upgrade restarts every container once.

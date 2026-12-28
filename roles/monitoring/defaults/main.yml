@@ -221,23 +221,28 @@ monitoring_alerting_enabled: false
 #   - the first label of a probed Caddy hostname (authentik.<host> -> authentik),
 #   - the docker compose project of a container (postgres-business, immich, ...),
 #   - the container name (prometheus, grafana, ...).
-monitoring_alert_critical_services:
-  - authentik
-  - nextcloud
-  - immich
-  - postgres-business
-  - postgres-immich
-  - postgres-nextcloud
-  - prometheus
-  - grafana
-  - ntfy
+# The database instances follow their postgres_<instance>_enabled switch (group_vars/all/
+# postgres.yml): a retired instance is neither critical nor "gone".
+monitoring_alert_critical_services: >-
+  {{ ['authentik', 'nextcloud', 'immich']
+     + (['postgres-business'] if (postgres_business_enabled | default(true) | bool) else [])
+     + (['postgres-immich'] if (postgres_immich_enabled | default(false) | bool) else [])
+     + (['postgres-nextcloud'] if (postgres_nextcloud_enabled | default(false) | bool) else [])
+     + ['prometheus', 'grafana', 'ntfy'] }}
 # A service is down when its probe fails / a container of it is gone for this long.
 monitoring_alert_down_for_critical: 5m
 monitoring_alert_down_for_warning: 10m
 # Containers that may disappear without an alarm (regex on the container name). Compose
 # one-off containers (docker compose run) are never watched. A container removed on purpose
 # is reported for a day (it is "gone" until it drops out of the 24 h lookback).
-monitoring_alert_container_ignore: "^$"
+# Default: the containers of a retired database instance (postgres_<instance>_enabled: false
+# stops the stack and drops its exporter) — they are gone on purpose.
+monitoring_alert_container_ignore: >-
+  {{ (['^$']
+      + (['^(postgres-business|pg-exporter-postgres-business)$'] if not (postgres_business_enabled | default(true) | bool) else [])
+      + (['^(postgres-immich|pg-exporter-postgres-immich)$'] if not (postgres_immich_enabled | default(false) | bool) else [])
+      + (['^(postgres-nextcloud|pg-exporter-postgres-nextcloud)$'] if not (postgres_nextcloud_enabled | default(false) | bool) else []))
+     | join('|') }}
 
 monitoring_alert_disk_warning_pct: 20            # free space per filesystem
 monitoring_alert_disk_critical_pct: 10

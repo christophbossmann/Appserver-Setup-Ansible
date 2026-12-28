@@ -108,7 +108,7 @@
     # Tagged with every CONSUMER so it is built whenever one of them is selected (built once,
     # cached; the stacks reference it with pull_policy: never). NOT in base — only built if a
     # consumer is actually deployed.
-    - { role: rclone_ldap_image, tags: [rclone_ldap_image, business, immich, nextcloud, n8n], when: "(deploy_business_db | bool) or ('n8n' in (caddy_services | default({})))" }
+    - { role: rclone_ldap_image, tags: [rclone_ldap_image, business, immich, nextcloud, n8n], when: "(deploy_immich | bool) or (deploy_nextcloud | bool) or ('n8n' in (caddy_services | default({})))" }
     - { role: compose_stack, vars: { stack: postgres }, tags: [postgres], when: "'n8n' in (caddy_services | default({}))" }   # dev/shared instance (n8n); NOT needed by immich/nextcloud (they have their own)
     - { role: compose_stack, vars: { stack: postgres-business }, tags: [business, postgres, postgres_business, immich, nextcloud], when: "deploy_business_db | bool" }   # shared DB for immich+nextcloud — tagged with both so either app pulls it standalone
     - { role: compose_stack, vars: { stack: postgres-immich }, tags: [business, postgres, postgres_immich, immich], when: "deploy_immich_db | bool" }         # Immich's own instance (the split)

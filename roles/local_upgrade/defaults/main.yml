@@ -22,25 +22,22 @@ local_upgrade_dir: /opt/ansible-local
 # not have; upgrade it from the laptop. headscale itself is only a compose redeploy (image +
 # config from group_vars) and IS offered: the VPN control server must never lag behind the
 # auto-updating clients (Tailscale 1.106 + headscale < 0.29.8 = no tunnel at all).
-local_upgrade_services:
-  - snapshots              # the snapshot page: list / delete / keep / roll back (needs the `snapshot` helper)
-  - host                   # server packages + Caddy build + reboot (playbooks/host-upgrade.yml)
-  - immich
-  - nextcloud
-  - authentik
-  - postgres_business      # database image of the shared immich + nextcloud instance (same Postgres major only)
-  - postgres_immich        # database image of Immich's own instance (the split)
-  - postgres_nextcloud     # database image of Nextcloud's own instance (the split)
-  - grafana
-  - prometheus
-  - node_exporter
-  - blackbox_exporter
-  - ntfy                   # alert push (only where monitoring_alerting_enabled)
-  - postgres_exporter
-  - cadvisor
-  - dozzle
-  - acme_dns               # sqlite state is copied before + put back on a rollback
-  - headscale              # VPN control server; sqlite state copied + put back on a rollback
+# The database instances (postgres_business = the shared immich + nextcloud instance,
+# postgres_immich / postgres_nextcloud = the apps' own ones after the split; image upgrades
+# within the same Postgres major) are offered only while their postgres_<instance>_enabled
+# switch is on (group_vars/all/postgres.yml).
+#   snapshots  the snapshot page: list / delete / keep / roll back (needs the `snapshot` helper)
+#   host       server packages + Caddy build + reboot (playbooks/host-upgrade.yml)
+#   ntfy       alert push (only where monitoring_alerting_enabled)
+#   acme_dns   sqlite state is copied before + put back on a rollback
+#   headscale  VPN control server; sqlite state copied + put back on a rollback
+local_upgrade_services: >-
+  {{ ['snapshots', 'host', 'immich', 'nextcloud', 'authentik']
+     + (['postgres_business'] if (postgres_business_enabled | default(true) | bool) else [])
+     + (['postgres_immich'] if (postgres_immich_enabled | default(false) | bool) else [])
+     + (['postgres_nextcloud'] if (postgres_nextcloud_enabled | default(false) | bool) else [])
+     + ['grafana', 'prometheus', 'node_exporter', 'blackbox_exporter', 'ntfy',
+        'postgres_exporter', 'cadvisor', 'dozzle', 'acme_dns', 'headscale'] }}
 
 # Vault keys (regexes on the key NAME) that are NOT copied to the host: secrets this host has
 # no use for. Everything else the host already holds in its services' config files anyway.

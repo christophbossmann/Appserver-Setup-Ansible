@@ -205,10 +205,30 @@
             stack: "{{ _app }}"
             compose_stack_pull: false
 
+        # Nextcloud reads dbhost from config.php — the POSTGRES_HOST env of the container only
+        # counts at install time. Without this it silently keeps writing to the OLD instance.
+        - name: Nextcloud config.php points at the target instance
+          ansible.builtin.command:
+            argv: "{{ _occ + ['config:system:set', 'dbhost', '--value=' ~ _tgt] }}"
+          register: _ncdbhost
+          until: _ncdbhost.rc == 0
+          retries: 12
+          delay: 5
+          changed_when: true
+          when: _app == 'nextcloud'
+
         - name: Nextcloud out of maintenance mode
           ansible.builtin.command:
             argv: "{{ _occ + ['maintenance:mode', '--off'] }}"
           changed_when: true
+          when: _app == 'nextcloud'
+
+        - name: Verify nextcloud's configured database host
+          ansible.builtin.command:
+            argv: "{{ _occ + ['config:system:get', 'dbhost'] }}"
+          register: _ncget
+          changed_when: false
+          failed_when: (_ncget.stdout | trim) != _tgt
           when: _app == 'nextcloud'
 
         - name: Verify nextcloud (installed, no DB upgrade pending, users listed)
@@ -251,6 +271,18 @@
           args: { executable: /bin/bash }
           changed_when: false
           when: _app == 'immich'
+
+        # The proof that the app really moved: its database on the source has no client left
+        # (the exporter talks to the maintenance database, not to the app's).
+        - name: No client of the app's database remains on the source instance
+          ansible.builtin.command:
+            argv: [docker, exec, "{{ _src }}", psql, -U, "{{ _src_user }}", -XAtc,
+                   "select count(*) from pg_stat_activity where datname = '{{ _db }}' and backend_type = 'client backend'"]
+          register: _srcconn
+          until: (_srcconn.stdout | trim) == '0'
+          retries: 6
+          delay: 5
+          changed_when: false
 
         - name: Persist the switch to the private config
           ansible.builtin.lineinfile:
@@ -305,6 +337,17 @@
           vars:
             stack: "{{ _app }}"
             compose_stack_pull: false
+
+        - name: Nextcloud config.php back at the source instance
+          ansible.builtin.command:
+            argv: "{{ _occ + ['config:system:set', 'dbhost', '--value=' ~ _src] }}"
+          register: _ncback
+          until: _ncback.rc == 0
+          retries: 12
+          delay: 5
+          changed_when: true
+          failed_when: false
+          when: _app == 'nextcloud'
 
         - name: Nextcloud out of maintenance mode
           ansible.builtin.command:
